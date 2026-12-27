@@ -1,17 +1,16 @@
 //! PoC: load the system Widevine CDM and emit a real ChromeCDM license
 //! challenge from a CENC pssh box.
 //!
-//! Run: `cargo run --bin cdm_challenge -- [libwidevinecdm.so] <pssh_box_file>`
-//! The pssh file is the raw CENC pssh box (e.g. decoded from a Spotify
-//! seektable's `pssh.widevine`). With no `.so` arg, a CDM is located on the
-//! system automatically.
+//! Run: `cargo run --bin cdm_challenge -- [cdm_library_path] <pssh_box_file>`
+//! The pssh file is the raw CENC pssh box. With no path arg, a CDM is located
+//! on the system automatically.
 
 use base64::Engine;
 
-use cdm_host::{vendor, CdmHost};
+use cdm_host::{vendor, CdmHost, InitDataType};
 
 fn main() -> anyhow::Result<()> {
-    let so = std::env::args()
+    let cdm_path = std::env::args()
         .nth(1)
         .map(std::path::PathBuf::from)
         .or_else(vendor::locate_system_cdm)
@@ -20,20 +19,29 @@ fn main() -> anyhow::Result<()> {
         .nth(2)
         .unwrap_or_else(|| "/tmp/pssh.bin".to_string());
     let pssh = std::fs::read(&pssh_path)?;
-    println!("CDM: {}\npssh box: {} bytes", so.display(), pssh.len());
+    println!(
+        "CDM: {}\npssh box: {} bytes",
+        cdm_path.display(),
+        pssh.len()
+    );
 
-    let cdm = CdmHost::open(&so)?;
-    println!("✓ CDM opened + initialized");
+    let cdm = CdmHost::open(&cdm_path)?;
+    println!("✓ CDM opened + initialized (ABI v{})", cdm.abi_version());
 
-    let challenge = cdm.challenge(&pssh)?;
-    println!("✓ challenge generated: {} bytes", challenge.len());
+    let session = cdm.create_session(InitDataType::Cenc, &pssh)?;
+    let challenge = session.challenge();
+    println!(
+        "✓ session {} created, challenge generated: {} bytes",
+        session.id(),
+        challenge.len()
+    );
 
-    // quick sanity: a Widevine SignedMessage starts with field 1 (type) varint.
+    // Quick sanity: a Widevine SignedMessage typically identifies ChromeCDM.
     let looks_chromecdm = challenge.windows(9).any(|w| w == b"ChromeCDM");
     println!("  contains \"ChromeCDM\": {looks_chromecdm}");
     println!(
         "  base64: {}",
-        base64::engine::general_purpose::STANDARD.encode(&challenge)
+        base64::engine::general_purpose::STANDARD.encode(challenge)
     );
     Ok(())
 }

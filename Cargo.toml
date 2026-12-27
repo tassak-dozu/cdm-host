@@ -2,10 +2,10 @@
 name = "cdm-host"
 version = "0.1.0"
 edition = "2021"
-description = "Native host for the system Widevine CDM (libwidevinecdm.so) via its official cdm::ContentDecryptionModule interface — generate license challenges and decrypt CENC, no key extraction."
+description = "Cross-platform native host for the system Widevine CDM via its official cdm::ContentDecryptionModule interface — generate license challenges and decrypt CENC/CBCS, no key extraction."
 license = "MIT"
-repository = "https://github.com/Kopuz-org/cdm-host"
-keywords = ["widevine", "cdm", "drm", "cenc", "decrypt"]
+repository = "https://github.com/tassak-dozu/cdm-host"
+keywords = ["widevine", "cdm", "drm", "cenc", "cbcs", "decrypt"]
 categories = ["multimedia", "api-bindings"]
 
 [lib]
@@ -17,8 +17,8 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Fetch the CDM from Google's Chrome package when none is found locally.
-download = ["dep:ureq", "dep:lzma-rs", "dep:ruzstd", "dep:tar"]
+# Fetch the CDM from Google's .crx3 CDN via Mozilla's GMP manifest (SHA-512 verified).
+download = ["dep:quick-xml", "dep:serde_json", "dep:sha2", "dep:ureq", "dep:zip"]
 
 [build-dependencies]
 cc = "1"
@@ -29,7 +29,8 @@ thiserror = "2"
 base64 = "0.22"
 
 # Optional, only for the `download` fallback in `vendor` (pure-Rust extraction).
+quick-xml = { version = "0.42", optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
 ureq = { version = "2", optional = true }
-lzma-rs = { version = "0.3", optional = true }
-ruzstd = { version = "0.7", optional = true }
-tar = { version = "0.4", optional = true }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }

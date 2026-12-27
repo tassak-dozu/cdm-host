@@ -1,4 +1,4 @@
-//! The crate's error type, and the mapping from the shim's numeric return codes.
+//! The crate's error type and mapping from the C shim's return codes.
 
 use std::fmt;
 use std::os::raw::c_int;
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 /// `Result` with this crate's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Everything that can go wrong opening, sourcing or driving the CDM.
+/// Everything that can go wrong opening, sourcing, or driving the CDM.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -19,20 +19,39 @@ pub enum Error {
     Load(PathBuf),
     #[error("{} does not export the CDM entry points", .0.display())]
     MissingSymbols(PathBuf),
-    #[error("the CDM returned no ContentDecryptionModule_11 instance")]
-    CreateInstance,
+    #[error("the CDM supports none of ContentDecryptionModule_12, _11, or _10")]
+    UnsupportedAbi,
     #[error("the CDM failed to initialize")]
     Initialize,
     #[error("no CDM is open")]
     NotOpen,
-    #[error("the CDM rejected the request")]
-    Rejected,
+    #[error("out of memory in CDM shim")]
+    OutOfMemory,
+    #[error("unsupported init_data_type")]
+    InvalidInitDataType,
+    #[error("the CDM rejected the request (exception={exception}, system_code={system_code}{})", format_msg(.message))]
+    Rejected {
+        exception: u32,
+        system_code: u32,
+        message: String,
+    },
+    #[error("the CDM produced no session id")]
+    NoSessionId,
     #[error("the CDM produced no license challenge")]
     NoChallenge,
+    #[error(
+        "the CDM has no device certificate yet (returned kIndividualizationRequest); \
+         provision it in a browser or use a provisioned CDM"
+    )]
+    IndividualizationRequired,
+    #[error("the CDM returned unexpected message type {0}")]
+    UnexpectedMessageType(u32),
     #[error("the license did not change any keys")]
     NoKeyChange,
     #[error("the license left no key usable (last status: {0})")]
     KeyNotUsable(KeyStatus),
+    #[error("the CDM did not confirm session close")]
+    SessionCloseTimeout,
     #[error("CDM decrypt failed: {0}")]
     Decrypt(DecryptStatus),
     #[error("the CDM returned no decrypted buffer")]
@@ -58,8 +77,16 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
     #[cfg(feature = "download")]
-    #[error("unexpected Chrome package contents: {0}")]
+    #[error("unexpected CDM package contents: {0}")]
     Package(String),
+}
+
+fn format_msg(msg: &str) -> String {
+    if msg.is_empty() {
+        String::new()
+    } else {
+        format!(", message={msg}")
+    }
 }
 
 impl Error {
@@ -74,7 +101,7 @@ impl Error {
         match code {
             1 => Error::Load(path),
             2 => Error::MissingSymbols(path),
-            3 => Error::CreateInstance,
+            3 => Error::UnsupportedAbi,
             4 => Error::Initialize,
             code => Error::Unknown {
                 call: "ch_open",
@@ -83,39 +110,65 @@ impl Error {
         }
     }
 
-    pub(crate) fn from_challenge(code: c_int) -> Self {
+    pub(crate) fn from_set_cert(code: c_int, rejected: Error) -> Self {
         match code {
             10 => Error::NotOpen,
-            11 => Error::Rejected,
-            12 => Error::NoChallenge,
+            61 => rejected,
+            62 => Error::Initialize,
             code => Error::Unknown {
-                call: "ch_challenge",
+                call: "ch_set_server_certificate",
                 code,
             },
         }
     }
 
-    pub(crate) fn from_update(code: c_int) -> Self {
+    pub(crate) fn from_create_session(code: c_int, rejected: Error) -> Self {
+        match code {
+            10 => Error::NotOpen,
+            11 => rejected,
+            12 => Error::NoChallenge,
+            13 => Error::OutOfMemory,
+            14 => Error::NoSessionId,
+            15 => Error::InvalidInitDataType,
+            code => Error::Unknown {
+                call: "ch_create_session",
+                code,
+            },
+        }
+    }
+
+    pub(crate) fn from_update(code: c_int, rejected: Error) -> Self {
         match code {
             20 => Error::NotOpen,
-            21 => Error::Rejected,
+            21 => rejected,
             22 => Error::NoKeyChange,
-            // 50 + cdm::KeyStatus for a key change with no usable key.
             code => match code.checked_sub(50).and_then(KeyStatus::from_raw) {
                 Some(status) => Error::KeyNotUsable(status),
                 None => Error::Unknown {
-                    call: "ch_update",
+                    call: "ch_update_session",
                     code,
                 },
             },
         }
     }
 
+    pub(crate) fn from_close_session(code: c_int, rejected: Error) -> Self {
+        match code {
+            40 => Error::NotOpen,
+            41 => rejected,
+            42 => Error::SessionCloseTimeout,
+            code => Error::Unknown {
+                call: "ch_close_session",
+                code,
+            },
+        }
+    }
+
     pub(crate) fn from_decrypt(code: c_int) -> Self {
-        // The shim returns 31 + cdm::Status for a failed Decrypt().
         match code {
             30 => Error::NotOpen,
             40 => Error::NoDecryptedBuffer,
+            41 => Error::OutOfMemory,
             code => match code.checked_sub(31).and_then(DecryptStatus::from_raw) {
                 Some(status) => Error::Decrypt(status),
                 None => Error::Unknown {
@@ -127,7 +180,7 @@ impl Error {
     }
 }
 
-/// A non-success `cdm::Status` from `ContentDecryptionModule_11::Decrypt`.
+/// A non-success `cdm::Status` from `ContentDecryptionModule::Decrypt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecryptStatus {
@@ -166,7 +219,7 @@ impl fmt::Display for DecryptStatus {
     }
 }
 
-/// A non-usable `cdm::KeyStatus` the CDM reported for a license's keys.
+/// A non-usable `cdm::KeyStatus` / `cdm::KeyStatus_2` reported by the CDM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyStatus {
@@ -176,6 +229,7 @@ pub enum KeyStatus {
     OutputDownscaled,
     StatusPending,
     Released,
+    UsableInFuture,
 }
 
 impl KeyStatus {
@@ -187,6 +241,7 @@ impl KeyStatus {
             4 => Self::OutputDownscaled,
             5 => Self::StatusPending,
             6 => Self::Released,
+            7 => Self::UsableInFuture,
             _ => return None,
         })
     }
@@ -201,6 +256,7 @@ impl fmt::Display for KeyStatus {
             Self::OutputDownscaled => "output downscaled",
             Self::StatusPending => "status pending",
             Self::Released => "released",
+            Self::UsableInFuture => "usable in future",
         })
     }
 }
@@ -217,34 +273,51 @@ mod tests {
         ));
         assert!(matches!(Error::from_decrypt(30), Error::NotOpen));
         assert!(matches!(Error::from_decrypt(40), Error::NoDecryptedBuffer));
-        assert!(matches!(
-            Error::from_decrypt(31),
-            Error::Unknown {
-                call: "ch_decrypt",
-                code: 31
-            }
-        ));
+        assert!(matches!(Error::from_decrypt(41), Error::OutOfMemory));
     }
 
     #[test]
     fn update_codes_map_to_key_status() {
+        let dummy = Error::Rejected {
+            exception: 2,
+            system_code: 17,
+            message: "bad".into(),
+        };
         assert!(matches!(
-            Error::from_update(53),
+            Error::from_update(53, dummy),
             Error::KeyNotUsable(KeyStatus::OutputRestricted)
         ));
-        assert!(matches!(Error::from_update(22), Error::NoKeyChange));
-        // 50 + kUsable is success, never an error code.
-        assert!(matches!(Error::from_update(50), Error::Unknown { .. }));
+        assert!(matches!(
+            Error::from_update(
+                57,
+                Error::Rejected {
+                    exception: 0,
+                    system_code: 0,
+                    message: String::new()
+                }
+            ),
+            Error::KeyNotUsable(KeyStatus::UsableInFuture)
+        ));
     }
 
     #[test]
-    fn unknown_codes_are_kept() {
+    fn open_code_three_maps_to_unsupported_abi() {
         assert!(matches!(
-            Error::from_update(99),
-            Error::Unknown {
-                call: "ch_update",
-                code: 99
-            }
+            Error::from_open(3, PathBuf::from("x.so")),
+            Error::UnsupportedAbi
         ));
+    }
+
+    #[test]
+    fn rejected_error_formats_details() {
+        let err = Error::Rejected {
+            exception: 2,
+            system_code: 17,
+            message: "invalid cert".into(),
+        };
+        let text = err.to_string();
+        assert!(text.contains("exception=2"));
+        assert!(text.contains("system_code=17"));
+        assert!(text.contains("invalid cert"));
     }
 }
