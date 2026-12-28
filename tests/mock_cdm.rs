@@ -499,7 +499,15 @@ unsafe extern "C" fn mock_destroy(this: *mut MockCdm) {
 }
 "#;
 
-fn build_mock_cdm() -> (PathBuf, PathBuf) {
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_mock_cdm() -> (TempDir, PathBuf) {
     let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -537,12 +545,12 @@ fn build_mock_cdm() -> (PathBuf, PathBuf) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    (dir, lib_path)
+    (TempDir(dir), lib_path)
 }
 
 #[test]
 fn mock_cdm_full_lifecycle_multi_instance_timers_and_zero_copy() {
-    let (dir, lib_path) = build_mock_cdm();
+    let (_dir, lib_path) = build_mock_cdm();
 
     // Open two concurrent instances sharing the same module.
     let host1 = CdmHost::open(&lib_path).unwrap();
@@ -576,11 +584,22 @@ fn mock_cdm_full_lifecycle_multi_instance_timers_and_zero_copy() {
         .unwrap();
     assert_eq!(sess.challenge(), b"ChromeCDM-challenge");
 
-    // Decrypt before key load yields NoKey.
+    // Decrypt before key load yields NoKey; decrypt_into must reclaim caller buffer.
+    let mut scratch = Vec::with_capacity(64);
+    let scratch_ptr = scratch.as_ptr();
     let err = host1
-        .decrypt(b"abc", &[0; 16], &[0; 16], EncryptionScheme::Cenc, &[])
+        .decrypt_into(
+            b"abc",
+            &[0; 16],
+            &[0; 16],
+            EncryptionScheme::Cenc,
+            &[],
+            &mut scratch,
+        )
         .unwrap_err();
     assert!(matches!(err, Error::Decrypt(DecryptStatus::NoKey)));
+    assert_eq!(scratch.as_ptr(), scratch_ptr);
+    assert!(scratch.capacity() >= 64);
 
     // Non-usable key status surfaces status, system_code, and key metadata.
     let err = sess.update(b"expired").unwrap_err();
@@ -663,18 +682,12 @@ fn mock_cdm_full_lifecycle_multi_instance_timers_and_zero_copy() {
     let sess2 = host2.create_session(InitDataType::Cenc, b"ok").unwrap();
     sess2.close().unwrap();
     drop(host2);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn mock_cdm_probes_v10_and_refcounts_init_deinit() {
-    let (dir, lib_path) = build_mock_cdm();
+fn mock_cdm_probes_v11_v10_and_refcounts_init_deinit() {
+    let (_dir, lib_path) = build_mock_cdm();
 
-    // Inspect init/deinit counts and ABI v10 probe via raw libloading? We just use
-    // CdmHost and verify probing v10 directly after setting SUPPORTED_VERSION = 10.
-    // Compile-time check: we can't call libloading directly unless it's in dev-deps
-    // (it is in deps!).
     let lib = unsafe { libloading::Library::new(&lib_path) }.unwrap();
     let set_ver: libloading::Symbol<unsafe extern "C" fn(u32)> =
         unsafe { lib.get(b"mock_set_supported_version\0") }.unwrap();
@@ -683,17 +696,24 @@ fn mock_cdm_probes_v10_and_refcounts_init_deinit() {
     let get_deinit: libloading::Symbol<unsafe extern "C" fn() -> u32> =
         unsafe { lib.get(b"mock_get_deinit_count\0") }.unwrap();
 
+    unsafe { set_ver(11) };
+    let h11 = CdmHost::open(&lib_path).unwrap();
+    assert_eq!(h11.abi_version(), 11);
+    drop(h11);
+    assert_eq!(unsafe { get_init() }, 1);
+    assert_eq!(unsafe { get_deinit() }, 1);
+
     unsafe { set_ver(10) };
     let h1 = CdmHost::open(&lib_path).unwrap();
     assert_eq!(h1.abi_version(), 10);
-    assert_eq!(unsafe { get_init() }, 1);
-    assert_eq!(unsafe { get_deinit() }, 0);
+    assert_eq!(unsafe { get_init() }, 2);
+    assert_eq!(unsafe { get_deinit() }, 1);
 
     let h2 = CdmHost::open(&lib_path).unwrap();
     assert_eq!(h2.abi_version(), 10);
-    // Shared refcounted module: init MUST still be 1.
-    assert_eq!(unsafe { get_init() }, 1);
-    assert_eq!(unsafe { get_deinit() }, 0);
+    // Shared refcounted module: init MUST stay 2.
+    assert_eq!(unsafe { get_init() }, 2);
+    assert_eq!(unsafe { get_deinit() }, 1);
 
     let mut s = h1.create_session(InitDataType::Cenc, b"v10").unwrap();
     s.update(b"usable").unwrap();
@@ -704,11 +724,10 @@ fn mock_cdm_probes_v10_and_refcounts_init_deinit() {
     drop(s);
 
     drop(h1);
-    assert_eq!(unsafe { get_deinit() }, 0);
+    assert_eq!(unsafe { get_deinit() }, 1);
     drop(h2);
     // Only after the last host drops does DeinitializeCdmModule run.
-    assert_eq!(unsafe { get_deinit() }, 1);
+    assert_eq!(unsafe { get_deinit() }, 2);
 
     drop(lib);
-    let _ = std::fs::remove_dir_all(&dir);
 }

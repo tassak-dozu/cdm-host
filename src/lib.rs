@@ -99,6 +99,14 @@ pub(crate) fn len_u32(len: usize, label: &'static str) -> Result<u32> {
     u32::try_from(len).map_err(|_| Error::InvalidInput(label))
 }
 
+fn slice_ptr_or_null<T>(slice: &[T]) -> *const T {
+    if slice.is_empty() {
+        std::ptr::null()
+    } else {
+        slice.as_ptr()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal CDM instance wrapper (field drop order guarantees safe teardown:
 // `cdm` destroys first, then `host`, then refcounted `module`).
@@ -152,12 +160,13 @@ impl CdmInner {
     }
 
     pub(crate) fn close_raw_session(&self, sid: &[u8]) -> Result<()> {
-        let _ = len_u32(sid.len(), "session_id")?;
         if let Some(sess) = self.host.state.borrow_mut().sessions.get_mut(sid) {
             sess.closed = false;
         }
         let pid = self.alloc_promise();
-        self.cdm.close_session(pid, sid);
+        self.cdm
+            .close_session(pid, sid)
+            .map_err(Error::InvalidInput)?;
 
         let outcome =
             self.await_promise(pid, |st, _| st.sessions.get(sid).is_some_and(|s| s.closed));
@@ -195,20 +204,16 @@ impl CdmInner {
         let (scheme_raw, pattern) = scheme.to_raw();
 
         let input = InputBuffer2 {
-            data: data.as_ptr(),
+            data: slice_ptr_or_null(data),
             data_size,
             encryption_scheme: scheme_raw,
-            key_id: key_id.as_ptr(),
+            key_id: slice_ptr_or_null(key_id),
             key_id_size,
             _pad0: 0,
-            iv: iv.as_ptr(),
+            iv: slice_ptr_or_null(iv),
             iv_size,
             _pad1: 0,
-            subsamples: if subsamples.is_empty() {
-                std::ptr::null()
-            } else {
-                subsamples.as_ptr()
-            },
+            subsamples: slice_ptr_or_null(subsamples),
             num_subsamples: num_subs,
             _pad2: 0,
             pattern,
@@ -263,7 +268,8 @@ pub struct CdmHost {
 impl CdmHost {
     /// Load and initialize a CDM instance from `path`. Probes ABI `v12 -> v11 -> v10`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let module = LoadedModule::open(path.as_ref())?;
+        let path = path.as_ref();
+        let module = LoadedModule::open(path)?;
         let mut host = HostObject::new(12);
         let (cdm, abi_version) = module.create_instance(&mut host)?;
         let inner = Rc::new(CdmInner {
@@ -276,15 +282,20 @@ impl CdmHost {
         inner.cdm.initialize(false, false, false);
         inner.drain_due_timers(MAX_TIMER_STEPS, || inner.host.state.borrow().initialized);
 
-        let st = inner.host.state.borrow();
-        if st.initialized && st.init_ok {
-            drop(st);
+        let (initialized, init_ok) = {
+            let st = inner.host.state.borrow();
+            (st.initialized, st.init_ok)
+        };
+        if !initialized {
+            return Err(Error::Timeout("Initialize"));
+        }
+        if init_ok {
             Ok(Self {
                 inner,
                 _not_send_sync: PhantomData,
             })
         } else {
-            Err(Error::Initialize)
+            Err(Error::Initialize(path.to_path_buf()))
         }
     }
 
@@ -322,9 +333,11 @@ impl CdmHost {
     /// If the license server returned a `SignedMessage` (`type == 5`), unwrap
     /// it with [`unwrap_service_certificate`] first.
     pub fn set_server_certificate(&self, cert: &[u8]) -> Result<()> {
-        let _ = len_u32(cert.len(), "server certificate")?;
         let pid = self.inner.alloc_promise();
-        self.inner.cdm.set_server_certificate(pid, cert);
+        self.inner
+            .cdm
+            .set_server_certificate(pid, cert)
+            .map_err(Error::InvalidInput)?;
 
         match self.inner.await_promise(pid, |_, out| out.is_some()) {
             Some(PromiseOutcome::Resolved) => Ok(()),
@@ -344,14 +357,16 @@ impl CdmHost {
         init_data_type: InitDataType,
         init_data: &[u8],
     ) -> Result<CdmSession> {
-        let _ = len_u32(init_data.len(), "init_data")?;
         let pid = self.inner.alloc_promise();
-        self.inner.cdm.create_session(
-            pid,
-            SESSION_TYPE_TEMPORARY,
-            init_data_type.to_raw(),
-            init_data,
-        );
+        self.inner
+            .cdm
+            .create_session(
+                pid,
+                SESSION_TYPE_TEMPORARY,
+                init_data_type.to_raw(),
+                init_data,
+            )
+            .map_err(Error::InvalidInput)?;
 
         let outcome = self.inner.await_promise(pid, |st, out| match out {
             Some(PromiseOutcome::NewSession(sid)) => {
@@ -362,10 +377,13 @@ impl CdmHost {
 
         let id_bytes = match outcome {
             Some(PromiseOutcome::NewSession(sid)) if !sid.is_empty() => sid,
+            Some(PromiseOutcome::NewSession(_)) => return Err(Error::NoSessionId),
             Some(other) => {
-                return Err(other.into_rejection_error().unwrap_or(Error::NoSessionId));
+                return Err(other
+                    .into_rejection_error()
+                    .unwrap_or(Error::Timeout("CreateSessionAndGenerateRequest")));
             }
-            None => return Err(Error::NoSessionId),
+            None => return Err(Error::Timeout("CreateSessionAndGenerateRequest")),
         };
 
         let msg = self

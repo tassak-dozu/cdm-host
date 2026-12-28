@@ -12,11 +12,23 @@
 //!    atomically into place.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Error, Result};
 
 #[cfg(feature = "download")]
 mod download;
+
+static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_stage_suffix() -> String {
+    let seq = NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{seq}", std::process::id())
+}
+
+fn is_nonempty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
 
 /// The CDM library's file name on this OS.
 #[cfg(target_os = "macos")]
@@ -60,7 +72,7 @@ const PLATFORM_DIR: Option<&str> = None;
 pub fn ensure(dir: &Path) -> Result<PathBuf> {
     let dir = &expand_tilde(dir);
     let target = dir.join(SO_NAME);
-    if target.exists() {
+    if is_nonempty_file(&target) {
         return Ok(target);
     }
     std::fs::create_dir_all(dir)
@@ -83,7 +95,7 @@ pub fn ensure(dir: &Path) -> Result<PathBuf> {
 }
 
 fn copy_atomic(src: &Path, dir: &Path, target: &Path) -> Result<()> {
-    let staged = dir.join(format!(".{SO_NAME}.{}.part", std::process::id()));
+    let staged = dir.join(format!(".{SO_NAME}.{}.part", next_stage_suffix()));
     let res = (|| {
         std::fs::copy(src, &staged)
             .map_err(|e| Error::io(format!("copy CDM from {}", src.display()), e))?;
@@ -138,13 +150,15 @@ fn expand_tilde_with(path: &Path, home: Option<PathBuf>) -> PathBuf {
 /// CDM exists.
 pub fn locate_system_cdm() -> Option<PathBuf> {
     let platform = PLATFORM_DIR?;
-    if let Ok(p) = std::env::var("WIDEVINE_CDM") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-        if let Some(found) = newest_in_roots(&[p], platform, SO_NAME) {
-            return Some(found);
+    if let Some(raw) = std::env::var_os("WIDEVINE_CDM") {
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            if is_nonempty_file(&p) {
+                return Some(p);
+            }
+            if let Some(found) = newest_in_roots(&[p], platform, SO_NAME) {
+                return Some(found);
+            }
         }
     }
 
@@ -329,7 +343,7 @@ fn newest_in_roots(roots: &[PathBuf], platform: &str, so_name: &str) -> Option<P
             continue;
         }
         let direct = root.join("_platform_specific").join(platform).join(so_name);
-        if direct.is_file() {
+        if is_nonempty_file(&direct) {
             let version = read_manifest_version(&root.join("manifest.json"));
             update_best(
                 &mut best,
@@ -350,9 +364,9 @@ fn newest_in_roots(roots: &[PathBuf], platform: &str, so_name: &str) -> Option<P
             }
             let chromium_path = dir.join("_platform_specific").join(platform).join(so_name);
             let flat_path = dir.join(so_name);
-            let found = if chromium_path.is_file() {
+            let found = if is_nonempty_file(&chromium_path) {
                 Some(chromium_path)
-            } else if flat_path.is_file() {
+            } else if is_nonempty_file(&flat_path) {
                 Some(flat_path)
             } else {
                 None
@@ -391,11 +405,13 @@ fn parse_manifest_version_minimal(text: &str) -> Option<String> {
 
     while i < bytes.len() {
         match bytes[i] {
-            b'{' => {
+            b'{' | b'[' => {
+                expect_value_for_version = false;
                 depth += 1;
                 i += 1;
             }
-            b'}' => {
+            b'}' | b']' => {
+                expect_value_for_version = false;
                 depth = depth.saturating_sub(1);
                 i += 1;
             }
@@ -417,7 +433,8 @@ fn parse_manifest_version_minimal(text: &str) -> Option<String> {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
             _ => {
                 expect_value_for_version = false;
-                i += 1;
+                let step = text[i..].chars().next()?.len_utf8();
+                i += step;
             }
         }
     }
@@ -568,6 +585,33 @@ mod tests {
             parse_manifest_version_minimal(json).as_deref(),
             Some("4.10.3112.0")
         );
+    }
+
+    #[test]
+    fn parse_manifest_version_minimal_handles_object_value_and_non_ascii() {
+        let obj_ver = r#"{"version":{"major":4},"name":"Widevine"}"#;
+        assert_eq!(parse_manifest_version_minimal(obj_ver), None);
+
+        let non_ascii = r#"/* üöç */ {"name":"Widevine","version":"4.10.3112.0"}"#;
+        assert_eq!(
+            parse_manifest_version_minimal(non_ascii).as_deref(),
+            Some("4.10.3112.0")
+        );
+    }
+
+    #[test]
+    fn is_nonempty_file_rejects_empty_and_dir() {
+        let base = temp_test_dir("nonempty");
+        std::fs::create_dir_all(&base).unwrap();
+        let empty = base.join("empty.so");
+        let full = base.join("full.so");
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&full, b"x").unwrap();
+
+        assert!(!is_nonempty_file(&base));
+        assert!(!is_nonempty_file(&empty));
+        assert!(is_nonempty_file(&full));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

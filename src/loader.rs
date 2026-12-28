@@ -17,7 +17,7 @@ use crate::abi::{
     CDM_MODULE_VERSION_10, CDM_MODULE_VERSION_11, CDM_MODULE_VERSION_12,
 };
 use crate::error::{Error, Result};
-use crate::host::HostObject;
+use crate::host::{HostObject, HostState};
 
 const KEY_SYSTEM_WIDEVINE: &[u8] = b"com.widevine.alpha";
 const PROBE_VERSIONS: [c_int; 3] = [
@@ -114,6 +114,7 @@ impl LoadedModule {
         let ks_ptr = KEY_SYSTEM_WIDEVINE.as_ptr().cast::<c_char>();
         let ks_len = KEY_SYSTEM_WIDEVINE.len() as u32;
         for version in PROBE_VERSIONS {
+            *host.state.borrow_mut() = HostState::default();
             host.set_abi_version(version);
             let user_data = (host as *mut HostObject).cast::<c_void>();
             let inst = unsafe { (self.create)(version, ks_ptr, ks_len, get_cdm_host, user_data) };
@@ -124,7 +125,7 @@ impl LoadedModule {
                 ));
             }
         }
-        Err(Error::UnsupportedAbi)
+        Err(Error::UnsupportedAbi(self.key.clone()))
     }
 }
 

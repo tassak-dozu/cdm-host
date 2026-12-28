@@ -36,7 +36,12 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo build --locked --all-features
       # Runs CDM-free unit tests and the mock CDM cdylib integration tests.
+      - run: cargo test --locked
       - run: cargo test --locked --all-features
+      - name: Check rustdoc warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --all-features
 
       # CI-only ABI layout & vtable slot verification against vendor/content_decryption_module.h.
       # Crate consumers never need a C/C++ compiler.

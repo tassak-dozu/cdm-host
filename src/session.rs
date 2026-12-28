@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use crate::error::{Error, KeyInfo, KeyStatus, Result, SessionMessage};
 use crate::host::PromiseOutcome;
-use crate::{len_u32, CdmInner};
+use crate::CdmInner;
 
 /// An open temporary CDM session owning a license challenge and its loaded keys.
 ///
@@ -105,8 +105,6 @@ impl CdmSession {
         if self.closed {
             return Err(Error::SessionClosed);
         }
-        let _ = len_u32(self.id_bytes.len(), "session_id")?;
-        let _ = len_u32(license.len(), "license")?;
 
         {
             let mut st = self.inner.host.state.borrow_mut();
@@ -123,7 +121,10 @@ impl CdmSession {
         }
 
         let pid = self.inner.alloc_promise();
-        self.inner.cdm.update_session(pid, &self.id_bytes, license);
+        self.inner
+            .cdm
+            .update_session(pid, &self.id_bytes, license)
+            .map_err(Error::InvalidInput)?;
 
         let outcome = self.inner.await_promise(pid, |st, _| {
             st.sessions

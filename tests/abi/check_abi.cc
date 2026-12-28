@@ -18,6 +18,7 @@ using namespace cdm;
 namespace {
 
 static_assert(sizeof(void*) == 8, "check_abi.cc targets 64-bit platforms");
+static_assert(sizeof(bool) == 1, "bool size");
 static_assert(sizeof(Pattern) == 8, "Pattern size");
 static_assert(sizeof(SubsampleEntry) == 8, "SubsampleEntry size");
 static_assert(sizeof(Policy) == 4, "Policy size");

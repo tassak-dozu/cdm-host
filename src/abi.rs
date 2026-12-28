@@ -330,15 +330,15 @@ impl CdmInstance {
         }
     }
 
-    pub fn set_server_certificate(&self, promise_id: u32, cert: &[u8]) {
-        unsafe {
-            (self.vtable().set_server_certificate)(
-                self.raw,
-                promise_id,
-                cert.as_ptr(),
-                cert.len() as u32,
-            );
-        }
+    pub fn set_server_certificate(&self, promise_id: u32, cert: &[u8]) -> Result<(), &'static str> {
+        let cert_len = u32::try_from(cert.len()).map_err(|_| "server certificate")?;
+        let cert_ptr = if cert.is_empty() {
+            std::ptr::null()
+        } else {
+            cert.as_ptr()
+        };
+        unsafe { (self.vtable().set_server_certificate)(self.raw, promise_id, cert_ptr, cert_len) };
+        Ok(())
     }
 
     pub fn create_session(
@@ -347,41 +347,61 @@ impl CdmInstance {
         session_type: u32,
         init_data_type: u32,
         init_data: &[u8],
-    ) {
+    ) -> Result<(), &'static str> {
+        let init_len = u32::try_from(init_data.len()).map_err(|_| "init_data")?;
+        let init_ptr = if init_data.is_empty() {
+            std::ptr::null()
+        } else {
+            init_data.as_ptr()
+        };
         unsafe {
             (self.vtable().create_session_and_generate_request)(
                 self.raw,
                 promise_id,
                 session_type,
                 init_data_type,
-                init_data.as_ptr(),
-                init_data.len() as u32,
+                init_ptr,
+                init_len,
             );
         }
+        Ok(())
     }
 
-    pub fn update_session(&self, promise_id: u32, sid: &[u8], license: &[u8]) {
+    pub fn update_session(
+        &self,
+        promise_id: u32,
+        sid: &[u8],
+        license: &[u8],
+    ) -> Result<(), &'static str> {
+        let sid_len = u32::try_from(sid.len()).map_err(|_| "session_id")?;
+        let lic_len = u32::try_from(license.len()).map_err(|_| "license")?;
+        let sid_ptr = if sid.is_empty() {
+            std::ptr::null()
+        } else {
+            sid.as_ptr().cast::<c_char>()
+        };
+        let lic_ptr = if license.is_empty() {
+            std::ptr::null()
+        } else {
+            license.as_ptr()
+        };
         unsafe {
             (self.vtable().update_session)(
-                self.raw,
-                promise_id,
-                sid.as_ptr().cast::<c_char>(),
-                sid.len() as u32,
-                license.as_ptr(),
-                license.len() as u32,
+                self.raw, promise_id, sid_ptr, sid_len, lic_ptr, lic_len,
             );
         }
+        Ok(())
     }
 
-    pub fn close_session(&self, promise_id: u32, sid: &[u8]) {
-        unsafe {
-            (self.vtable().close_session)(
-                self.raw,
-                promise_id,
-                sid.as_ptr().cast::<c_char>(),
-                sid.len() as u32,
-            );
-        }
+    pub fn close_session(&self, promise_id: u32, sid: &[u8]) -> Result<(), &'static str> {
+        let sid_len = u32::try_from(sid.len()).map_err(|_| "session_id")?;
+        let sid_ptr = if sid.is_empty() {
+            std::ptr::null()
+        } else {
+            sid.as_ptr().cast::<c_char>()
+        };
+        unsafe { (self.vtable().close_session)(self.raw, promise_id, sid_ptr, sid_len) };
+        Ok(())
     }
 
     pub fn timer_expired(&self, context: *mut c_void) {

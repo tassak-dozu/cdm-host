@@ -79,6 +79,10 @@ fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     loop {
         let b = *bytes.get(*pos)?;
         *pos += 1;
+        // On the 10th byte of a u64 varint only bit 0 is valid.
+        if shift == 63 && (b & 0xfe) != 0 {
+            return None;
+        }
         value |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
             return Some(value);
@@ -200,6 +204,15 @@ mod tests {
         assert_eq!(&multi[34..50], &kid);
         assert_eq!(&multi[50..52], &[0x12, 16]);
         assert_eq!(&multi[52..68], &kid2);
+    }
+
+    #[test]
+    fn unwrap_service_certificate_rejects_overflowing_varint() {
+        // 10-byte varint with bit 1 set on the 10th byte (exceeds u64::MAX).
+        let mut overflow = vec![0x08];
+        overflow.extend_from_slice(&[0x80; 9]);
+        overflow.push(0x02);
+        assert_eq!(unwrap_service_certificate(&overflow), None);
     }
 
     #[test]

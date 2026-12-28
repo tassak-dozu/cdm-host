@@ -37,15 +37,16 @@ static BUFFER_VTABLE: BufferVtable = BufferVtable {
 };
 
 impl RustBuffer {
-    fn new(mut data: Vec<u8>, capacity: usize) -> Box<Self> {
+    fn try_new(mut data: Vec<u8>, capacity: usize) -> Option<Box<Self>> {
         if data.len() < capacity {
+            data.try_reserve_exact(capacity - data.len()).ok()?;
             data.resize(capacity, 0);
         }
-        Box::new(Self {
+        Some(Box::new(Self {
             vtable: &BUFFER_VTABLE,
             data,
             size: 0,
-        })
+        }))
     }
 
     pub fn into_vec(mut self) -> Vec<u8> {
@@ -117,6 +118,13 @@ impl RustDecryptedBlock {
         let ptr = self.buffer.cast::<RustBuffer>();
         self.buffer = std::ptr::null_mut();
         Some(unsafe { Box::from_raw(ptr) })
+    }
+}
+
+impl Drop for RustDecryptedBlock {
+    fn drop(&mut self) {
+        // Reclaim any buffer left attached by a CDM returning non-kSuccess.
+        drop(self.take_buffer());
     }
 }
 
@@ -238,8 +246,12 @@ impl HostState {
         let deadline = if delay_ms <= 0 {
             now
         } else {
-            now.checked_add(Duration::from_millis(delay_ms as u64))
-                .unwrap_or(now)
+            // Drop timers that overflow `Instant` (e.g. i64::MAX "never") instead
+            // of firing them immediately.
+            let Some(d) = now.checked_add(Duration::from_millis(delay_ms as u64)) else {
+                return;
+            };
+            d
         };
         let seq = self.next_timer_seq;
         self.next_timer_seq = self.next_timer_seq.wrapping_add(1);
@@ -369,7 +381,10 @@ unsafe extern "C" fn host_allocate(this: *mut c_void, capacity: u32) -> *mut c_v
     } else {
         host.state.borrow_mut().spare_buf.take().unwrap_or_default()
     };
-    Box::into_raw(RustBuffer::new(recycled, cap)).cast::<c_void>()
+    match RustBuffer::try_new(recycled, cap) {
+        Some(buf) => Box::into_raw(buf).cast::<c_void>(),
+        None => std::ptr::null_mut(),
+    }
 }
 
 unsafe extern "C" fn host_set_timer(this: *mut c_void, delay_ms: i64, context: *mut c_void) {
@@ -480,10 +495,11 @@ unsafe extern "C" fn host_on_session_keys_change(
 ) {
     let host = host_ref(this);
     let sid = raw_chars(session_id, session_id_size).to_vec();
-    let mut parsed = Vec::with_capacity(keys_info_count as usize);
+    let mut parsed = Vec::new();
     let mut any_usable = false;
     if !keys_info.is_null() && keys_info_count > 0 {
         let slice = slice::from_raw_parts(keys_info, keys_info_count as usize);
+        parsed.reserve(slice.len());
         for k in slice {
             let status = KeyStatus::from_raw(k.status);
             if status == KeyStatus::Usable {
@@ -510,14 +526,11 @@ unsafe extern "C" fn host_on_expiration_change(
     new_expiry_time: f64,
 ) {
     let host = host_ref(this);
-    let sid = raw_chars(session_id, session_id_size).to_vec();
+    let sid = raw_chars(session_id, session_id_size);
     let expiry = expiry_from_wall_time(new_expiry_time);
-    host.state
-        .borrow_mut()
-        .sessions
-        .entry(sid)
-        .or_default()
-        .expiration = expiry;
+    if let Some(sess) = host.state.borrow_mut().sessions.get_mut(sid) {
+        sess.expiration = expiry;
+    }
 }
 
 unsafe extern "C" fn host_on_session_closed(
@@ -526,13 +539,10 @@ unsafe extern "C" fn host_on_session_closed(
     session_id_size: u32,
 ) {
     let host = host_ref(this);
-    let sid = raw_chars(session_id, session_id_size).to_vec();
-    host.state
-        .borrow_mut()
-        .sessions
-        .entry(sid)
-        .or_default()
-        .closed = true;
+    let sid = raw_chars(session_id, session_id_size);
+    if let Some(sess) = host.state.borrow_mut().sessions.get_mut(sid) {
+        sess.closed = true;
+    }
 }
 
 unsafe extern "C" fn host_send_platform_challenge(
@@ -566,3 +576,64 @@ unsafe extern "C" fn host_create_file_io(_this: *mut c_void, _client: *mut c_voi
 unsafe extern "C" fn host_request_storage_id(_this: *mut c_void, _version: u32) {}
 
 unsafe extern "C" fn host_report_metrics(_this: *mut c_void, _metric_name: u32, _value: u64) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_timer_never_fires_overflowing_delay_immediately() {
+        let mut state = HostState::default();
+        let before = Instant::now();
+        state.push_timer(i64::MAX, std::ptr::null_mut());
+        assert!(state.pop_due_timer(before).is_none());
+        if let Some(deadline) = state.next_timer_deadline() {
+            assert!(deadline > before);
+        }
+    }
+
+    #[test]
+    fn keys_change_handles_null_pointer_with_large_count() {
+        let host = HostObject::new(12);
+        let sid = b"s1";
+        unsafe {
+            host_on_session_keys_change(
+                (&*host as *const HostObject).cast_mut().cast(),
+                sid.as_ptr().cast(),
+                sid.len() as u32,
+                false,
+                std::ptr::null(),
+                u32::MAX,
+            );
+        }
+        let st = host.state.borrow();
+        let sess = st.sessions.get(sid.as_slice()).unwrap();
+        assert!(sess.keys.is_empty());
+        assert!(!sess.has_usable_key);
+    }
+
+    #[test]
+    fn late_expiration_and_closed_do_not_create_ghost_sessions() {
+        let host = HostObject::new(12);
+        let sid = b"gone";
+        let ptr = (&*host as *const HostObject).cast_mut().cast();
+        unsafe {
+            host_on_expiration_change(ptr, sid.as_ptr().cast(), sid.len() as u32, 1_900_000_000.0);
+            host_on_session_closed(ptr, sid.as_ptr().cast(), sid.len() as u32);
+        }
+        assert!(host.state.borrow().sessions.is_empty());
+    }
+
+    #[test]
+    fn decrypted_block_drop_reclaims_attached_buffer() {
+        let buf = RustBuffer::try_new(Vec::new(), 32).unwrap();
+        let mut blk = RustDecryptedBlock::new();
+        unsafe {
+            block_set_decrypted_buffer(
+                (&mut blk as *mut RustDecryptedBlock).cast(),
+                Box::into_raw(buf).cast(),
+            );
+        }
+        drop(blk);
+    }
+}

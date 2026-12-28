@@ -23,10 +23,10 @@ pub enum Error {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    #[error("the CDM supports none of ContentDecryptionModule_12, _11, or _10")]
-    UnsupportedAbi,
-    #[error("the CDM failed to initialize")]
-    Initialize,
+    #[error("{} supports none of ContentDecryptionModule_12, _11, or _10", .0.display())]
+    UnsupportedAbi(PathBuf),
+    #[error("the CDM at {} failed to initialize", .0.display())]
+    Initialize(PathBuf),
     #[error("the CDM session is closed")]
     SessionClosed,
     #[error(

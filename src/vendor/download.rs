@@ -2,13 +2,21 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::time::Duration;
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use sha2::{Digest, Sha512};
 
-use super::{set_executable, PLATFORM_DIR, SO_NAME};
+use super::{next_stage_suffix, set_executable, PLATFORM_DIR, SO_NAME};
 use crate::{Error, Result};
+
+/// Mozilla GMP manifest Firefox version & build ID (update if Mozilla retires this branch).
+const GMP_FIREFOX_VERSION: &str = "140.0";
+const GMP_BUILD_ID: &str = "20250801000000";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Mozilla GMP platform token for the `download` feature.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -66,17 +74,23 @@ pub(super) fn download_into(dir: &Path, target: &Path) -> Result<()> {
     })?;
 
     let manifest_url = format!(
-        "https://aus5.mozilla.org/update/3/GMP/140.0/20250801000000/{gmp_platform}/en-US/release/default/default/default/update.xml"
+        "https://aus5.mozilla.org/update/3/GMP/{GMP_FIREFOX_VERSION}/{GMP_BUILD_ID}/{gmp_platform}/en-US/release/default/default/default/update.xml"
     );
-    let xml = fetch_text(&manifest_url, "fetch Mozilla GMP manifest")?;
+    let agent = build_agent();
+    let xml = fetch_text(&agent, &manifest_url, "fetch Mozilla GMP manifest")?;
     let addon = parse_gmp_manifest(&xml)?;
 
-    let crx = fetch_bounded(&addon.url, addon.size, "download Widevine .crx3 package")?;
+    let crx = fetch_bounded(
+        &agent,
+        &addon.url,
+        addon.size,
+        "download Widevine .crx3 package",
+    )?;
     verify_crx_digest(&crx, addon.size, &addon.sha512_hex)?;
 
     let zip_bytes = strip_crx3_header(&crx)?;
     let safe_version = sanitize_version(&addon.version);
-    let staging_dir = dir.join(format!(".{safe_version}.part"));
+    let staging_dir = dir.join(format!(".{safe_version}.{}.part", next_stage_suffix()));
     let _ = std::fs::remove_dir_all(&staging_dir);
     std::fs::create_dir_all(&staging_dir)
         .map_err(|e| Error::io(format!("create staging dir {}", staging_dir.display()), e))?;
@@ -104,11 +118,30 @@ fn sanitize_version(version: &str) -> String {
     }
 }
 
-fn fetch_text(url: &str, context: &'static str) -> Result<String> {
-    let resp = ureq::get(url).call().map_err(|e| Error::Download {
+fn build_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+}
+
+fn ensure_https(url: &str, context: &str) -> Result<()> {
+    if url.starts_with("https://") {
+        Ok(())
+    } else {
+        Err(Error::Package(format!(
+            "refusing non-HTTPS URL ({context})"
+        )))
+    }
+}
+
+fn fetch_text(agent: &ureq::Agent, url: &str, context: &'static str) -> Result<String> {
+    ensure_https(url, context)?;
+    let resp = agent.get(url).call().map_err(|e| Error::Download {
         context,
         source: e.into(),
     })?;
+    ensure_https(resp.get_url(), context)?;
     let mut body = String::new();
     resp.into_reader()
         .take(MAX_MANIFEST_BYTES + 1)
@@ -120,19 +153,23 @@ fn fetch_text(url: &str, context: &'static str) -> Result<String> {
     Ok(body)
 }
 
-fn fetch_bounded(url: &str, expected_size: u64, context: &'static str) -> Result<Vec<u8>> {
-    if !url.starts_with("https://") {
-        return Err(Error::Package("refusing non-HTTPS CDM download URL".into()));
-    }
+fn fetch_bounded(
+    agent: &ureq::Agent,
+    url: &str,
+    expected_size: u64,
+    context: &'static str,
+) -> Result<Vec<u8>> {
+    ensure_https(url, context)?;
     if expected_size == 0 || expected_size > MAX_CRX_BYTES {
         return Err(Error::Package(format!(
             "unexpected CDM archive size {expected_size}"
         )));
     }
-    let resp = ureq::get(url).call().map_err(|e| Error::Download {
+    let resp = agent.get(url).call().map_err(|e| Error::Download {
         context,
         source: e.into(),
     })?;
+    ensure_https(resp.get_url(), context)?;
     let mut bytes = Vec::with_capacity(expected_size as usize);
     resp.into_reader()
         .take(expected_size + 1)
@@ -157,64 +194,70 @@ fn read_attr(e: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn apply_integrity_attrs(
-    e: &BytesStart<'_>,
-    label: &str,
-    url: &mut Option<String>,
-    sha512_hex: &mut Option<String>,
-    size: &mut Option<u64>,
-) -> Result<()> {
+struct RawArtifact {
+    url: Option<String>,
+    sha512_hex: Option<String>,
+    size: Option<u64>,
+}
+
+fn read_integrity_attrs(e: &BytesStart<'_>, label: &str) -> Result<RawArtifact> {
     if let Some(hf) = read_attr(e, "hashFunction")? {
         if !hf.eq_ignore_ascii_case("sha512") {
             return Err(Error::Package(format!("unsupported hashFunction: {hf}")));
         }
     }
-    *url = read_attr(e, "URL")?.or(url.take());
-    *sha512_hex = read_attr(e, "hashValue")?.or(sha512_hex.take());
-    if let Some(sz) = read_attr(e, "size")? {
-        *size = Some(
+    let size = match read_attr(e, "size")? {
+        Some(sz) => Some(
             sz.parse::<u64>()
                 .map_err(|_| Error::Package(format!("invalid {label} size")))?,
-        );
-    }
-    Ok(())
+        ),
+        None => None,
+    };
+    Ok(RawArtifact {
+        url: read_attr(e, "URL")?,
+        sha512_hex: read_attr(e, "hashValue")?,
+        size,
+    })
 }
 
 fn parse_gmp_manifest(xml: &str) -> Result<GmpAddon> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
     let mut in_widevine = false;
+    let mut found_widevine = false;
     let mut version: Option<String> = None;
-    let mut url: Option<String> = None;
-    let mut sha512_hex: Option<String> = None;
-    let mut size: Option<u64> = None;
+    let mut artifact: Option<RawArtifact> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.name().as_ref() == "addon" => {
-                if read_attr(&e, "id")?.as_deref() == Some("gmp-widevinecdm") {
-                    in_widevine = true;
-                    version = read_attr(&e, "version")?;
-                    apply_integrity_attrs(&e, "addon", &mut url, &mut sha512_hex, &mut size)?;
+            Ok(ev @ (Event::Start(_) | Event::Empty(_))) => {
+                let is_start = matches!(ev, Event::Start(_));
+                let (Event::Start(e) | Event::Empty(e)) = ev else {
+                    unreachable!();
+                };
+                match e.name().as_ref() {
+                    "addon"
+                        if !found_widevine
+                            && read_attr(&e, "id")?.as_deref() == Some("gmp-widevinecdm") =>
+                    {
+                        found_widevine = true;
+                        in_widevine = is_start;
+                        version = read_attr(&e, "version")?;
+                        let a = read_integrity_attrs(&e, "addon")?;
+                        if a.url.is_some() {
+                            artifact = Some(a);
+                        }
+                    }
+                    "patch" if in_widevine => {
+                        let is_complete = read_attr(&e, "type")?.as_deref() == Some("complete");
+                        if is_complete || artifact.is_none() {
+                            artifact = Some(read_integrity_attrs(&e, "patch")?);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Ok(Event::Empty(e)) if e.name().as_ref() == "addon" => {
-                if read_attr(&e, "id")?.as_deref() == Some("gmp-widevinecdm") {
-                    version = read_attr(&e, "version")?;
-                    apply_integrity_attrs(&e, "addon", &mut url, &mut sha512_hex, &mut size)?;
-                }
-            }
-            Ok(Event::Start(e) | Event::Empty(e))
-                if in_widevine && e.name().as_ref() == "patch" =>
-            {
-                let kind = read_attr(&e, "type")?;
-                if kind.as_deref() == Some("complete") || url.is_none() {
-                    apply_integrity_attrs(&e, "patch", &mut url, &mut sha512_hex, &mut size)?;
-                }
-            }
-            Ok(Event::End(e)) if e.name().as_ref() == "addon" => {
-                in_widevine = false;
-            }
+            Ok(Event::End(e)) if e.name().as_ref() == "addon" && in_widevine => break,
             Ok(Event::Eof) => break,
             Err(err) => return Err(Error::Package(format!("invalid GMP XML: {err}"))),
             _ => {}
@@ -222,18 +265,23 @@ fn parse_gmp_manifest(xml: &str) -> Result<GmpAddon> {
         buf.clear();
     }
 
-    let url = url.ok_or_else(|| Error::Package("no gmp-widevinecdm URL in GMP XML".into()))?;
-    if !url.starts_with("https://") {
-        return Err(Error::Package("GMP URL is not HTTPS".into()));
-    }
-    let sha512_hex =
-        sha512_hex.ok_or_else(|| Error::Package("no SHA-512 hash in GMP XML".into()))?;
+    let artifact =
+        artifact.ok_or_else(|| Error::Package("no gmp-widevinecdm URL in GMP XML".into()))?;
+    let url = artifact
+        .url
+        .ok_or_else(|| Error::Package("no gmp-widevinecdm URL in GMP XML".into()))?;
+    ensure_https(&url, "GMP manifest")?;
+    let sha512_hex = artifact
+        .sha512_hex
+        .ok_or_else(|| Error::Package("no SHA-512 hash in GMP XML".into()))?;
     if sha512_hex.len() != 128 || !sha512_hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(Error::Package(
             "invalid SHA-512 hex digest in GMP XML".into(),
         ));
     }
-    let size = size.ok_or_else(|| Error::Package("no package size in GMP XML".into()))?;
+    let size = artifact
+        .size
+        .ok_or_else(|| Error::Package("no package size in GMP XML".into()))?;
     if size == 0 || size > MAX_CRX_BYTES {
         return Err(Error::Package(format!(
             "unexpected GMP package size {size}"
@@ -365,6 +413,9 @@ fn extract_cdm_from_zip(
         if !is_safe_zip_path(&name) {
             return Err(Error::Package(format!("unsafe zip entry path: {name}")));
         }
+        if !entry.is_file() {
+            continue;
+        }
         let norm = name.replace('\\', "/");
         if let Some(pref) = &preferred_dir {
             if norm == format!("{pref}/{so_name}") || norm == *pref {
@@ -418,6 +469,24 @@ mod tests {
         assert_eq!(addon.url, "https://edgedl.me.gvt1.com/cdm.crx3");
         assert_eq!(addon.size, 2048);
         assert_eq!(addon.sha512_hex, digest);
+    }
+
+    #[test]
+    fn parse_gmp_manifest_does_not_mix_partial_and_complete_patch_attrs() {
+        let digest = "ab".repeat(64);
+        let xml = format!(
+            r#"<?xml version="1.0"?>
+<updates>
+  <addons>
+    <addon id="gmp-widevinecdm" version="4.10.3112.0">
+      <patch type="partial" URL="https://example.com/partial.mar" hashFunction="sha512" hashValue="{digest}" size="99"/>
+      <patch type="complete" URL="https://edgedl.me.gvt1.com/full.crx3" hashFunction="sha512" hashValue="{digest}"/>
+    </addon>
+  </addons>
+</updates>"#
+        );
+        // Complete patch lacks `size`: must fail instead of inheriting `99` from partial.
+        assert!(parse_gmp_manifest(&xml).is_err());
     }
 
     #[test]
