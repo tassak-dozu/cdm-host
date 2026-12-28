@@ -22,8 +22,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 static INIT_COUNT: AtomicU32 = AtomicU32::new(0);
 static DEINIT_COUNT: AtomicU32 = AtomicU32::new(0);
+static CLOSE_CALL_COUNT: AtomicU32 = AtomicU32::new(0);
 static INSTANCE_SEQ: AtomicU32 = AtomicU32::new(0);
 static SUPPORTED_VERSION: AtomicU32 = AtomicU32::new(12);
+static INIT_SUCCEEDS: AtomicU32 = AtomicU32::new(1);
 
 #[repr(C)]
 struct Pattern {
@@ -215,8 +217,18 @@ pub unsafe extern "C" fn mock_get_deinit_count() -> u32 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn mock_get_close_call_count() -> u32 {
+    CLOSE_CALL_COUNT.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn mock_set_supported_version(v: u32) {
     SUPPORTED_VERSION.store(v, Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mock_set_init_succeeds(ok: u32) {
+    INIT_SUCCEEDS.store(ok, Ordering::SeqCst);
 }
 
 #[no_mangle]
@@ -319,6 +331,16 @@ unsafe extern "C" fn mock_create_session(
     this.pending_sid = sid.clone();
     this.pending_pid = pid;
     this.last_sid = sid;
+    if data == b"empty-sid" {
+        // Schedule a due timer that must NOT be drained once empty session ID arrives.
+        (hvt.set_timer)(this.host.cast(), 0, TIMER_RENEWAL as *mut c_void);
+        (hvt.on_resolve_new_session_promise)(this.host.cast(), pid, std::ptr::null(), 0);
+        return;
+    }
+    if data == b"wrong-outcome" {
+        (hvt.on_resolve_promise)(this.host.cast(), pid);
+        return;
+    }
     if data == b"indiv" {
         let msg = b"cert-req";
         (hvt.on_resolve_new_session_promise)(
@@ -379,6 +401,12 @@ unsafe extern "C" fn mock_update_session(
         };
         (hvt.on_session_keys_change)(this.host.cast(), sid, sid_len, false, &info, 1);
         (hvt.on_resolve_promise)(this.host.cast(), pid);
+    } else if license == b"renewal-no-keys" {
+        (hvt.on_expiration_change)(this.host.cast(), sid, sid_len, 1_950_000_000.0);
+        (hvt.on_resolve_promise)(this.host.cast(), pid);
+    } else if license == b"close-during-update" {
+        (hvt.on_session_closed)(this.host.cast(), sid, sid_len);
+        (hvt.on_resolve_promise)(this.host.cast(), pid);
     } else {
         (hvt.on_resolve_promise)(this.host.cast(), pid);
     }
@@ -390,6 +418,7 @@ unsafe extern "C" fn mock_close_session(
     sid: *const c_char,
     sid_len: u32,
 ) {
+    CLOSE_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
     let this = &mut *this;
     let hvt = &*(*this.host).vt;
     (hvt.on_resolve_promise)(this.host.cast(), pid);
@@ -402,7 +431,7 @@ unsafe extern "C" fn mock_timer_expired(this: *mut MockCdm, ctx: *mut c_void) {
     match ctx as usize {
         TIMER_INIT if this.pending_init => {
             this.pending_init = false;
-            (hvt.on_initialized)(this.host.cast(), true);
+            (hvt.on_initialized)(this.host.cast(), INIT_SUCCEEDS.load(Ordering::SeqCst) != 0);
         }
         TIMER_CREATE => {
             let sid = &this.pending_sid;
@@ -456,6 +485,12 @@ unsafe extern "C" fn mock_decrypt(
         return 4; // kDecryptError
     }
     let bvt = &*(*buf).vt;
+    if src == b"fail-with-buf" {
+        let blk = block.cast::<BlockRaw>();
+        let blk_vt = &*(*blk).vt;
+        (blk_vt.set_decrypted_buffer)(block, buf.cast());
+        return 4; // kDecryptError
+    }
     let dst = slice::from_raw_parts_mut((bvt.data)(buf.cast()), input.data_size as usize);
 
     // Copy clear/cipher XOR 0x5A respecting subsamples so we verify SubsampleEntry layout!
@@ -584,9 +619,12 @@ fn mock_cdm_full_lifecycle_multi_instance_timers_and_zero_copy() {
         .unwrap();
     assert_eq!(sess.challenge(), b"ChromeCDM-challenge");
 
-    // Decrypt before key load yields NoKey; decrypt_into must reclaim caller buffer.
-    let mut scratch = Vec::with_capacity(64);
+    // Decrypt before key load yields NoKey; decrypt_into must reclaim caller buffer
+    // and clear stale bytes so no old plaintext remains.
+    let mut scratch = b"stale-data".to_vec();
+    scratch.reserve(54);
     let scratch_ptr = scratch.as_ptr();
+    let scratch_cap = scratch.capacity();
     let err = host1
         .decrypt_into(
             b"abc",
@@ -598,8 +636,9 @@ fn mock_cdm_full_lifecycle_multi_instance_timers_and_zero_copy() {
         )
         .unwrap_err();
     assert!(matches!(err, Error::Decrypt(DecryptStatus::NoKey)));
+    assert!(scratch.is_empty());
     assert_eq!(scratch.as_ptr(), scratch_ptr);
-    assert!(scratch.capacity() >= 64);
+    assert!(scratch.capacity() >= scratch_cap);
 
     // Non-usable key status surfaces status, system_code, and key metadata.
     let err = sess.update(b"expired").unwrap_err();
@@ -617,11 +656,21 @@ fn mock_cdm_full_lifecycle_multi_instance_timers_and_zero_copy() {
         other => panic!("unexpected error: {other:?}"),
     }
 
+    // Subsequent update with no key change reports NoKeyChange (not stale Expired).
+    assert!(matches!(sess.update(b"noop"), Err(Error::NoKeyChange)));
+
     // Usable license loads key, records expiration, schedules future renewal timer.
     sess.update(b"usable").unwrap();
     assert_eq!(sess.keys().len(), 1);
     assert_eq!(sess.keys()[0].status, KeyStatus::Usable);
     assert!(sess.expiration().is_some());
+
+    // Renewal without re-emitting OnSessionKeysChange succeeds and updates expiration.
+    sess.update(b"renewal-no-keys").unwrap();
+    assert_eq!(
+        sess.expiration(),
+        Some(UNIX_EPOCH + Duration::from_secs(1_950_000_000))
+    );
 
     // Future timer (30ms) must NOT have fired synchronously during update().
     assert!(host1.next_timer_deadline().is_some());
@@ -674,7 +723,23 @@ fn mock_cdm_full_lifecycle_multi_instance_timers_and_zero_copy() {
     assert_eq!(out.as_ptr(), initial_ptr);
     assert_eq!(out, clear);
 
-    // Calling update after close returns SessionClosed.
+    // Error after Allocate + SetDecryptedBuffer still clears `out` and preserves allocation.
+    let err_ptr = out.as_ptr();
+    let err = host1
+        .decrypt_into(
+            b"fail-with-buf",
+            &[0; 16],
+            &[0; 16],
+            EncryptionScheme::Cenc,
+            &[],
+            &mut out,
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Decrypt(DecryptStatus::DecryptError)));
+    assert!(out.is_empty());
+    assert_eq!(out.as_ptr(), err_ptr);
+
+    // Close the session cleanly.
     sess.close().unwrap();
 
     // Verify independent host2 still works when host1 drops!
@@ -729,5 +794,100 @@ fn mock_cdm_probes_v11_v10_and_refcounts_init_deinit() {
     // Only after the last host drops does DeinitializeCdmModule run.
     assert_eq!(unsafe { get_deinit() }, 2);
 
+    drop(lib);
+}
+
+#[test]
+fn mock_cdm_edge_cases_and_error_paths() {
+    let (_dir, lib_path) = build_mock_cdm();
+    let lib = unsafe { libloading::Library::new(&lib_path) }.unwrap();
+    let set_ver: libloading::Symbol<unsafe extern "C" fn(u32)> =
+        unsafe { lib.get(b"mock_set_supported_version\0") }.unwrap();
+    let set_init_ok: libloading::Symbol<unsafe extern "C" fn(u32)> =
+        unsafe { lib.get(b"mock_set_init_succeeds\0") }.unwrap();
+    let get_close_calls: libloading::Symbol<unsafe extern "C" fn() -> u32> =
+        unsafe { lib.get(b"mock_get_close_call_count\0") }.unwrap();
+
+    // Unsupported ABI version.
+    unsafe { set_ver(99) };
+    assert!(matches!(
+        CdmHost::open(&lib_path),
+        Err(Error::UnsupportedAbi(_))
+    ));
+
+    // Failed Initialize.
+    unsafe {
+        set_ver(12);
+        set_init_ok(0);
+    }
+    assert!(matches!(
+        CdmHost::open(&lib_path),
+        Err(Error::Initialize(_))
+    ));
+
+    // Restore init success for session error cases.
+    unsafe { set_init_ok(1) };
+    let host = CdmHost::open(&lib_path).unwrap();
+
+    // Empty session ID returns NoSessionId without draining unrelated due timers.
+    assert!(matches!(
+        host.create_session(InitDataType::Cenc, b"empty-sid"),
+        Err(Error::NoSessionId)
+    ));
+    assert!(host.next_timer_deadline().is_some());
+
+    // Unexpected promise resolution variant returns UnexpectedOutcome (not Timeout).
+    assert!(matches!(
+        host.create_session(InitDataType::Cenc, b"wrong-outcome"),
+        Err(Error::UnexpectedOutcome("CreateSessionAndGenerateRequest"))
+    ));
+
+    // CDM-initiated OnSessionClosed during update surfaces SessionClosed, and
+    // subsequent close() succeeds without calling CloseSession on the CDM again.
+    let mut sess = host.create_session(InitDataType::Cenc, b"ok").unwrap();
+    let closes_before = unsafe { get_close_calls() };
+    assert!(matches!(
+        sess.update(b"close-during-update"),
+        Err(Error::SessionClosed)
+    ));
+    assert!(sess.is_closed());
+    assert!(matches!(sess.update(b"usable"), Err(Error::SessionClosed)));
+    sess.close().unwrap();
+    assert_eq!(unsafe { get_close_calls() }, closes_before);
+
+    drop(host);
+    drop(lib);
+}
+
+#[test]
+fn mock_cdm_concurrent_open_and_drop_serializes_init_and_deinit() {
+    let (_dir, lib_path) = build_mock_cdm();
+    let lib = unsafe { libloading::Library::new(&lib_path) }.unwrap();
+    let get_init: libloading::Symbol<unsafe extern "C" fn() -> u32> =
+        unsafe { lib.get(b"mock_get_init_count\0") }.unwrap();
+    let get_deinit: libloading::Symbol<unsafe extern "C" fn() -> u32> =
+        unsafe { lib.get(b"mock_get_deinit_count\0") }.unwrap();
+
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let p = lib_path.clone();
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    let host = CdmHost::open(&p).unwrap();
+                    let sess = host.create_session(InitDataType::Cenc, b"ok").unwrap();
+                    sess.close().unwrap();
+                    drop(host);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let inits = unsafe { get_init() };
+    let deinits = unsafe { get_deinit() };
+    assert!(inits >= 1);
+    assert_eq!(inits, deinits);
     drop(lib);
 }

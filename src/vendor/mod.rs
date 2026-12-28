@@ -95,16 +95,44 @@ pub fn ensure(dir: &Path) -> Result<PathBuf> {
 }
 
 fn copy_atomic(src: &Path, dir: &Path, target: &Path) -> Result<()> {
-    let staged = dir.join(format!(".{SO_NAME}.{}.part", next_stage_suffix()));
+    let suffix = next_stage_suffix();
+    let staged = dir.join(format!(".{SO_NAME}.{suffix}.part"));
+    let sig_name = format!("{SO_NAME}.sig");
+    let src_sig = src.with_file_name(
+        src.file_name()
+            .map(|n| {
+                let mut s = n.to_os_string();
+                s.push(".sig");
+                s
+            })
+            .unwrap_or_else(|| std::ffi::OsString::from(&sig_name)),
+    );
+    let staged_sig = dir.join(format!(".{sig_name}.{suffix}.part"));
+    let target_sig = dir.join(&sig_name);
+    let copy_sig = is_nonempty_file(&src_sig);
     let res = (|| {
+        if copy_sig {
+            std::fs::copy(&src_sig, &staged_sig).map_err(|e| {
+                Error::io(format!("copy CDM signature from {}", src_sig.display()), e)
+            })?;
+        }
         std::fs::copy(src, &staged)
             .map_err(|e| Error::io(format!("copy CDM from {}", src.display()), e))?;
         set_executable(&staged)?;
+        if copy_sig {
+            std::fs::rename(&staged_sig, &target_sig).map_err(|e| {
+                Error::io(
+                    format!("move staged CDM signature into {}", target_sig.display()),
+                    e,
+                )
+            })?;
+        }
         std::fs::rename(&staged, target)
             .map_err(|e| Error::io(format!("move staged CDM into {}", target.display()), e))
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(&staged_sig);
     }
     res
 }
@@ -122,11 +150,15 @@ pub(crate) fn set_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn nonempty_env(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Expand a leading `~` (alone or as `~/...`) to `$HOME` (or `%USERPROFILE%`).
 fn expand_tilde(path: &Path) -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
+    let home = nonempty_env("HOME").or_else(|| nonempty_env("USERPROFILE"));
     expand_tilde_with(path, home)
 }
 
@@ -150,16 +182,12 @@ fn expand_tilde_with(path: &Path, home: Option<PathBuf>) -> PathBuf {
 /// CDM exists.
 pub fn locate_system_cdm() -> Option<PathBuf> {
     let platform = PLATFORM_DIR?;
-    if let Some(raw) = std::env::var_os("WIDEVINE_CDM") {
-        if !raw.is_empty() {
-            let p = PathBuf::from(raw);
-            if is_nonempty_file(&p) {
-                return Some(p);
-            }
-            if let Some(found) = newest_in_roots(&[p], platform, SO_NAME) {
-                return Some(found);
-            }
-        }
+    if let Some(p) = nonempty_env("WIDEVINE_CDM") {
+        return if is_nonempty_file(&p) {
+            Some(p)
+        } else {
+            newest_in_roots(&[p], platform, SO_NAME)
+        };
     }
 
     let (primary, secondary) = discovery_roots();
@@ -173,13 +201,11 @@ fn discovery_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
 
     #[cfg(target_os = "linux")]
     {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let config_home = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".config")));
-        let cache_home = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".cache")));
+        let home = nonempty_env("HOME");
+        let config_home =
+            nonempty_env("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
+        let cache_home =
+            nonempty_env("XDG_CACHE_HOME").or_else(|| home.as_ref().map(|h| h.join(".cache")));
 
         if let Some(cfg) = &config_home {
             for rel in [
@@ -201,6 +227,7 @@ fn discovery_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
             "/usr/lib/chromium-browser/WidevineCdm",
             "/opt/google/chrome/WidevineCdm",
             "/opt/brave.com/brave/WidevineCdm",
+            "/opt/brave-bin/WidevineCdm",
             "/opt/vivaldi/WidevineCdm",
             "/opt/microsoft/msedge/WidevineCdm",
         ] {
@@ -231,6 +258,10 @@ fn discovery_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
             }
             collect_profile_gmp_roots(&h.join(".mozilla/firefox"), &mut secondary);
             collect_profile_gmp_roots(
+                &h.join("snap/firefox/common/.mozilla/firefox"),
+                &mut secondary,
+            );
+            collect_profile_gmp_roots(
                 &h.join(".var/app/org.mozilla.firefox/.mozilla/firefox"),
                 &mut secondary,
             );
@@ -240,7 +271,7 @@ fn discovery_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
 
     #[cfg(target_os = "macos")]
     {
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Some(home) = nonempty_env("HOME") {
             let support = home.join("Library/Application Support");
             for rel in [
                 "Google/Chrome/WidevineCdm",
@@ -269,7 +300,7 @@ fn discovery_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        if let Some(local) = nonempty_env("LOCALAPPDATA") {
             for rel in [
                 "Google/Chrome/User Data/WidevineCdm",
                 "BraveSoftware/Brave-Browser/User Data/WidevineCdm",
@@ -281,14 +312,14 @@ fn discovery_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
             }
             secondary.push(local.join("Spotify/WidevineCdm"));
         }
-        if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        if let Some(roaming) = nonempty_env("APPDATA") {
             primary.push(roaming.join("Opera Software/Opera Stable/WidevineCdm"));
             collect_profile_gmp_roots(&roaming.join("Mozilla/Firefox/Profiles"), &mut secondary);
             collect_profile_gmp_roots(&roaming.join("zen/Profiles"), &mut secondary);
             secondary.push(roaming.join("discord/WidevineCdm"));
         }
         for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
-            if let Some(base) = std::env::var_os(env_key).map(PathBuf::from) {
+            if let Some(base) = nonempty_env(env_key) {
                 for rel in [
                     "Google/Chrome/Application",
                     "BraveSoftware/Brave-Browser/Application",
@@ -449,7 +480,25 @@ fn parse_json_string(text: &str, start_quote: usize) -> Option<(String, usize)> 
             '"' => return Some((out, start_quote + 1 + idx + 1)),
             '\\' => {
                 let (_, esc) = chars.next()?;
-                out.push(esc);
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let mut code = 0u32;
+                        for _ in 0..4 {
+                            let (_, h) = chars.next()?;
+                            code = (code << 4) | h.to_digit(16)?;
+                        }
+                        out.push(char::from_u32(code)?);
+                    }
+                    other => out.push(other),
+                }
             }
             other => out.push(other),
         }
@@ -462,167 +511,18 @@ fn version_key(path: &Path) -> Option<Vec<u64>> {
 }
 
 fn parse_dotted_version(s: &str) -> Option<Vec<u64>> {
-    let parts: Option<Vec<u64>> = s.split('.').map(|part| part.parse().ok()).collect();
+    let parts: Option<Vec<u64>> = s
+        .split('.')
+        .map(|part| {
+            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+                part.parse().ok()
+            } else {
+                None
+            }
+        })
+        .collect();
     parts.filter(|p| !p.is_empty())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn home() -> Option<PathBuf> {
-        Some(PathBuf::from("/home/u"))
-    }
-
-    fn temp_test_dir(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "cdm_host_{tag}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
-
-    #[test]
-    fn tilde_alone_is_home() {
-        assert_eq!(
-            expand_tilde_with(Path::new("~"), home()),
-            Path::new("/home/u")
-        );
-    }
-
-    #[test]
-    fn tilde_slash_joins_home() {
-        assert_eq!(
-            expand_tilde_with(Path::new("~/.local/share/cdm"), home()),
-            Path::new("/home/u/.local/share/cdm")
-        );
-    }
-
-    #[test]
-    fn other_paths_are_unchanged() {
-        for p in ["~user/cdm", "/opt/~/cdm", "cdm/~", "./~"] {
-            assert_eq!(expand_tilde_with(Path::new(p), home()), Path::new(p));
-        }
-    }
-
-    #[test]
-    fn tilde_without_home_is_unchanged() {
-        assert_eq!(
-            expand_tilde_with(Path::new("~/cdm"), None),
-            Path::new("~/cdm")
-        );
-    }
-
-    #[test]
-    fn parse_dotted_version_sorts_numerically() {
-        let mut v = [
-            parse_dotted_version("4.10.2830.0"),
-            parse_dotted_version("4.9.0.0"),
-            parse_dotted_version("4.10.1679.0"),
-            parse_dotted_version("10.0.0.0"),
-        ];
-        v.sort();
-        assert_eq!(
-            v,
-            [
-                Some(vec![4, 9, 0, 0]),
-                Some(vec![4, 10, 1679, 0]),
-                Some(vec![4, 10, 2830, 0]),
-                Some(vec![10, 0, 0, 0]),
-            ]
-        );
-    }
-
-    #[test]
-    fn newest_in_roots_picks_globally_newest_across_roots() {
-        let base = temp_test_dir("vendor_test");
-        let root_a = base.join("root_a");
-        let root_b = base.join("root_b");
-        let old_dir = root_a.join("4.10.2934.0/_platform_specific/linux_x64");
-        let new_dir = root_b.join("4.10.3112.0/_platform_specific/linux_x64");
-        std::fs::create_dir_all(&old_dir).unwrap();
-        std::fs::create_dir_all(&new_dir).unwrap();
-        let old_so = old_dir.join("libwidevinecdm.so");
-        let new_so = new_dir.join("libwidevinecdm.so");
-        std::fs::write(&old_so, b"old").unwrap();
-        std::fs::write(&new_so, b"new").unwrap();
-
-        let picked = newest_in_roots(&[root_a, root_b], "linux_x64", "libwidevinecdm.so");
-        let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(picked, Some(new_so));
-    }
-
-    #[test]
-    fn newest_in_roots_reads_manifest_version_for_unversioned_distro_layout() {
-        let base = temp_test_dir("distro_test");
-        let root_distro = base.join("distro");
-        let root_old = base.join("old");
-        let distro_so_dir = root_distro.join("_platform_specific/linux_x64");
-        let old_so_dir = root_old.join("4.10.2934.0/_platform_specific/linux_x64");
-        std::fs::create_dir_all(&distro_so_dir).unwrap();
-        std::fs::create_dir_all(&old_so_dir).unwrap();
-        std::fs::write(
-            root_distro.join("manifest.json"),
-            r#"{"name":"Widevine","version":"4.10.3112.0"}"#,
-        )
-        .unwrap();
-        let distro_so = distro_so_dir.join("libwidevinecdm.so");
-        std::fs::write(&distro_so, b"distro").unwrap();
-        std::fs::write(old_so_dir.join("libwidevinecdm.so"), b"old").unwrap();
-
-        let picked = newest_in_roots(&[root_old, root_distro], "linux_x64", "libwidevinecdm.so");
-        let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(picked, Some(distro_so));
-    }
-
-    #[test]
-    fn parse_manifest_version_minimal_ignores_nested_version() {
-        let json = r#"{"meta":{"version":"0.0.1"},"name":"Widevine","version":"4.10.3112.0"}"#;
-        assert_eq!(
-            parse_manifest_version_minimal(json).as_deref(),
-            Some("4.10.3112.0")
-        );
-    }
-
-    #[test]
-    fn parse_manifest_version_minimal_handles_object_value_and_non_ascii() {
-        let obj_ver = r#"{"version":{"major":4},"name":"Widevine"}"#;
-        assert_eq!(parse_manifest_version_minimal(obj_ver), None);
-
-        let non_ascii = r#"/* üöç */ {"name":"Widevine","version":"4.10.3112.0"}"#;
-        assert_eq!(
-            parse_manifest_version_minimal(non_ascii).as_deref(),
-            Some("4.10.3112.0")
-        );
-    }
-
-    #[test]
-    fn is_nonempty_file_rejects_empty_and_dir() {
-        let base = temp_test_dir("nonempty");
-        std::fs::create_dir_all(&base).unwrap();
-        let empty = base.join("empty.so");
-        let full = base.join("full.so");
-        std::fs::write(&empty, b"").unwrap();
-        std::fs::write(&full, b"x").unwrap();
-
-        assert!(!is_nonempty_file(&base));
-        assert!(!is_nonempty_file(&empty));
-        assert!(is_nonempty_file(&full));
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn newest_in_missing_root_is_none() {
-        assert_eq!(
-            newest_in_roots(
-                &[PathBuf::from("/nonexistent/WidevineCdm")],
-                "linux_x64",
-                "libwidevinecdm.so"
-            ),
-            None
-        );
-    }
-}
+mod tests;

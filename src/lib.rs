@@ -99,7 +99,7 @@ pub(crate) fn len_u32(len: usize, label: &'static str) -> Result<u32> {
     u32::try_from(len).map_err(|_| Error::InvalidInput(label))
 }
 
-fn slice_ptr_or_null<T>(slice: &[T]) -> *const T {
+pub(crate) fn slice_ptr_or_null<T>(slice: &[T]) -> *const T {
     if slice.is_empty() {
         std::ptr::null()
     } else {
@@ -110,12 +110,44 @@ fn slice_ptr_or_null<T>(slice: &[T]) -> *const T {
 // ---------------------------------------------------------------------------
 // Internal CDM instance wrapper (field drop order guarantees safe teardown:
 // `cdm` destroys first, then `host`, then refcounted `module`).
+//
+// `OwnedHost` stores a raw pointer instead of `Box<HostObject>` so moving it
+// into `CdmInner` / `Rc` after handing the pointer to the CDM never retags the
+// allocation as uniquely borrowed.
 // ---------------------------------------------------------------------------
+
+pub(crate) struct OwnedHost(*mut HostObject);
+
+impl OwnedHost {
+    fn new(abi_version: i32) -> Self {
+        Self(Box::into_raw(HostObject::new(abi_version)))
+    }
+
+    fn as_ptr(&self) -> *mut HostObject {
+        self.0
+    }
+}
+
+impl std::ops::Deref for OwnedHost {
+    type Target = HostObject;
+
+    fn deref(&self) -> &Self::Target {
+        unsafe { &*self.0 }
+    }
+}
+
+impl Drop for OwnedHost {
+    fn drop(&mut self) {
+        unsafe {
+            drop(Box::from_raw(self.0));
+        }
+    }
+}
 
 pub(crate) struct CdmInner {
     pub(crate) cdm: CdmInstance,
     abi_version: u32,
-    pub(crate) host: Box<HostObject>,
+    pub(crate) host: OwnedHost,
     module: Arc<LoadedModule>,
 }
 
@@ -160,13 +192,19 @@ impl CdmInner {
     }
 
     pub(crate) fn close_raw_session(&self, sid: &[u8]) -> Result<()> {
-        if let Some(sess) = self.host.state.borrow_mut().sessions.get_mut(sid) {
-            sess.closed = false;
+        let already_closed = self
+            .host
+            .state
+            .borrow()
+            .sessions
+            .get(sid)
+            .is_none_or(|s| s.closed);
+        if already_closed {
+            self.host.state.borrow_mut().sessions.remove(sid);
+            return Ok(());
         }
         let pid = self.alloc_promise();
-        self.cdm
-            .close_session(pid, sid)
-            .map_err(Error::InvalidInput)?;
+        self.cdm.close_session(pid, sid)?;
 
         let outcome =
             self.await_promise(pid, |st, _| st.sessions.get(sid).is_some_and(|s| s.closed));
@@ -237,9 +275,16 @@ impl CdmInner {
         }
 
         if status != STATUS_SUCCESS {
+            if out.capacity() == 0 {
+                if let Some(buf) = block.take_buffer() {
+                    *out = buf.into_vec();
+                }
+            }
+            out.clear();
             return Err(Error::Decrypt(DecryptStatus::from_raw(status)));
         }
         let Some(buf) = block.take_buffer() else {
+            out.clear();
             return Err(Error::NoDecryptedBuffer);
         };
         *out = buf.into_vec();
@@ -270,8 +315,8 @@ impl CdmHost {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let module = LoadedModule::open(path)?;
-        let mut host = HostObject::new(12);
-        let (cdm, abi_version) = module.create_instance(&mut host)?;
+        let host = OwnedHost::new(12);
+        let (cdm, abi_version) = unsafe { module.create_instance(host.as_ptr()) }?;
         let inner = Rc::new(CdmInner {
             cdm,
             abi_version: abi_version as u32,
@@ -334,16 +379,13 @@ impl CdmHost {
     /// it with [`unwrap_service_certificate`] first.
     pub fn set_server_certificate(&self, cert: &[u8]) -> Result<()> {
         let pid = self.inner.alloc_promise();
-        self.inner
-            .cdm
-            .set_server_certificate(pid, cert)
-            .map_err(Error::InvalidInput)?;
+        self.inner.cdm.set_server_certificate(pid, cert)?;
 
         match self.inner.await_promise(pid, |_, out| out.is_some()) {
             Some(PromiseOutcome::Resolved) => Ok(()),
             Some(other) => Err(other
                 .into_rejection_error()
-                .unwrap_or(Error::Timeout("SetServerCertificate"))),
+                .unwrap_or(Error::UnexpectedOutcome("SetServerCertificate"))),
             None => Err(Error::Timeout("SetServerCertificate")),
         }
     }
@@ -358,19 +400,16 @@ impl CdmHost {
         init_data: &[u8],
     ) -> Result<CdmSession> {
         let pid = self.inner.alloc_promise();
-        self.inner
-            .cdm
-            .create_session(
-                pid,
-                SESSION_TYPE_TEMPORARY,
-                init_data_type.to_raw(),
-                init_data,
-            )
-            .map_err(Error::InvalidInput)?;
+        self.inner.cdm.create_session(
+            pid,
+            SESSION_TYPE_TEMPORARY,
+            init_data_type.to_raw(),
+            init_data,
+        )?;
 
         let outcome = self.inner.await_promise(pid, |st, out| match out {
             Some(PromiseOutcome::NewSession(sid)) => {
-                st.sessions.get(sid).is_some_and(|s| !s.messages.is_empty())
+                sid.is_empty() || st.sessions.get(sid).is_some_and(|s| !s.messages.is_empty())
             }
             _ => false,
         });
@@ -381,7 +420,7 @@ impl CdmHost {
             Some(other) => {
                 return Err(other
                     .into_rejection_error()
-                    .unwrap_or(Error::Timeout("CreateSessionAndGenerateRequest")));
+                    .unwrap_or(Error::UnexpectedOutcome("CreateSessionAndGenerateRequest")));
             }
             None => return Err(Error::Timeout("CreateSessionAndGenerateRequest")),
         };
@@ -448,38 +487,4 @@ impl CdmHost {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn open_missing_library_fails_with_os_error() {
-        let path = Path::new("/nonexistent/libwidevinecdm.so");
-        assert!(matches!(CdmHost::open(path), Err(Error::Load { path: p, .. }) if p == path));
-    }
-
-    #[test]
-    fn init_data_type_and_encryption_scheme_mapping() {
-        assert_eq!(InitDataType::Cenc.to_raw(), INIT_DATA_TYPE_CENC);
-        assert_eq!(InitDataType::KeyIds.to_raw(), INIT_DATA_TYPE_KEY_IDS);
-        assert_eq!(InitDataType::WebM.to_raw(), INIT_DATA_TYPE_WEBM);
-
-        assert_eq!(
-            EncryptionScheme::Cenc.to_raw(),
-            (ENCRYPTION_SCHEME_CENC, Pattern::default())
-        );
-        assert_eq!(
-            EncryptionScheme::Cbcs {
-                crypt_byte_block: 1,
-                skip_byte_block: 9,
-            }
-            .to_raw(),
-            (
-                ENCRYPTION_SCHEME_CBCS,
-                Pattern {
-                    crypt_byte_block: 1,
-                    skip_byte_block: 9,
-                }
-            )
-        );
-    }
-}
+mod tests;

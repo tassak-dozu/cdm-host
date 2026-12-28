@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use libloading::Library;
 
@@ -40,12 +40,23 @@ pub struct LoadedModule {
 unsafe impl Send for LoadedModule {}
 unsafe impl Sync for LoadedModule {}
 
+struct ModuleRegistry {
+    map: Mutex<HashMap<PathBuf, Weak<LoadedModule>>>,
+    cond: Condvar,
+}
+
 impl LoadedModule {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
-            return Ok(existing);
+        let reg = registry();
+        let mut map = reg.map.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(existing) = map.get(&key) {
+            if let Some(arc) = existing.upgrade() {
+                return Ok(arc);
+            }
+            // Wait for the dropping thread to finish DeinitializeCdmModule,
+            // unload the library, and remove the dead entry before re-opening.
+            map = reg.cond.wait(map).unwrap_or_else(|e| e.into_inner());
         }
 
         let library = load_library(path).map_err(|e| Error::Load {
@@ -110,19 +121,24 @@ impl LoadedModule {
         Ok(module)
     }
 
-    pub fn create_instance(&self, host: &mut HostObject) -> Result<(CdmInstance, i32)> {
+    /// Create a CDM instance bound to `host`.
+    ///
+    /// # Safety
+    /// `host` must be a valid, uniquely owned heap pointer that remains pinned
+    /// and outlives the returned `CdmInstance`.
+    pub unsafe fn create_instance(&self, host: *mut HostObject) -> Result<(CdmInstance, i32)> {
         let ks_ptr = KEY_SYSTEM_WIDEVINE.as_ptr().cast::<c_char>();
         let ks_len = KEY_SYSTEM_WIDEVINE.len() as u32;
         for version in PROBE_VERSIONS {
-            *host.state.borrow_mut() = HostState::default();
-            host.set_abi_version(version);
-            let user_data = (host as *mut HostObject).cast::<c_void>();
-            let inst = unsafe { (self.create)(version, ks_ptr, ks_len, get_cdm_host, user_data) };
+            {
+                let host_ref = &*host;
+                *host_ref.state.borrow_mut() = HostState::default();
+                host_ref.set_abi_version(version);
+            }
+            let user_data = host.cast::<c_void>();
+            let inst = (self.create)(version, ks_ptr, ks_len, get_cdm_host, user_data);
             if !inst.is_null() {
-                return Ok((
-                    unsafe { CdmInstance::from_raw(inst.cast::<CdmRaw>()) },
-                    version,
-                ));
+                return Ok((CdmInstance::from_raw(inst.cast::<CdmRaw>()), version));
             }
         }
         Err(Error::UnsupportedAbi(self.key.clone()))
@@ -131,24 +147,27 @@ impl LoadedModule {
 
 impl Drop for LoadedModule {
     fn drop(&mut self) {
-        // Hold the registry lock across removal, DeinitializeCdmModule, and library
-        // unload so a concurrent open() cannot race init() against deinit().
-        let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(weak) = map.get(&self.key) {
-            if weak.strong_count() == 0 {
-                map.remove(&self.key);
-            }
-        }
+        // Hold the registry lock across DeinitializeCdmModule, library unload, and
+        // map removal so concurrent open() calls wait until teardown completes.
+        let reg = registry();
+        let mut map = reg.map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(deinit) = self.deinit {
             unsafe { deinit() };
         }
         drop(self.library.take());
+        if map.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+            map.remove(&self.key);
+        }
+        reg.cond.notify_all();
     }
 }
 
-fn registry() -> &'static Mutex<HashMap<PathBuf, Weak<LoadedModule>>> {
-    static MODULES: OnceLock<Mutex<HashMap<PathBuf, Weak<LoadedModule>>>> = OnceLock::new();
-    MODULES.get_or_init(|| Mutex::new(HashMap::new()))
+fn registry() -> &'static ModuleRegistry {
+    static MODULES: OnceLock<ModuleRegistry> = OnceLock::new();
+    MODULES.get_or_init(|| ModuleRegistry {
+        map: Mutex::new(HashMap::new()),
+        cond: Condvar::new(),
+    })
 }
 
 #[cfg(unix)]
@@ -170,7 +189,7 @@ unsafe extern "C" fn get_cdm_host(
         return std::ptr::null_mut();
     }
     let host = &*user_data.cast::<HostObject>();
-    if host_interface_version == host.abi_version {
+    if host_interface_version == host.abi_version.get() {
         user_data
     } else {
         std::ptr::null_mut()

@@ -13,6 +13,9 @@ compile_error!("cdm-host supports 64-bit targets only");
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::{offset_of, size_of};
 
+use crate::error::Result;
+use crate::{len_u32, slice_ptr_or_null};
+
 pub const CDM_MODULE_VERSION_10: c_int = 10;
 pub const CDM_MODULE_VERSION_11: c_int = 11;
 /// Note: `ContentDecryptionModule_12::kIsStable` is currently `false` in the
@@ -330,13 +333,9 @@ impl CdmInstance {
         }
     }
 
-    pub fn set_server_certificate(&self, promise_id: u32, cert: &[u8]) -> Result<(), &'static str> {
-        let cert_len = u32::try_from(cert.len()).map_err(|_| "server certificate")?;
-        let cert_ptr = if cert.is_empty() {
-            std::ptr::null()
-        } else {
-            cert.as_ptr()
-        };
+    pub fn set_server_certificate(&self, promise_id: u32, cert: &[u8]) -> Result<()> {
+        let cert_len = len_u32(cert.len(), "server certificate")?;
+        let cert_ptr = slice_ptr_or_null(cert);
         unsafe { (self.vtable().set_server_certificate)(self.raw, promise_id, cert_ptr, cert_len) };
         Ok(())
     }
@@ -347,13 +346,9 @@ impl CdmInstance {
         session_type: u32,
         init_data_type: u32,
         init_data: &[u8],
-    ) -> Result<(), &'static str> {
-        let init_len = u32::try_from(init_data.len()).map_err(|_| "init_data")?;
-        let init_ptr = if init_data.is_empty() {
-            std::ptr::null()
-        } else {
-            init_data.as_ptr()
-        };
+    ) -> Result<()> {
+        let init_len = len_u32(init_data.len(), "init_data")?;
+        let init_ptr = slice_ptr_or_null(init_data);
         unsafe {
             (self.vtable().create_session_and_generate_request)(
                 self.raw,
@@ -367,24 +362,11 @@ impl CdmInstance {
         Ok(())
     }
 
-    pub fn update_session(
-        &self,
-        promise_id: u32,
-        sid: &[u8],
-        license: &[u8],
-    ) -> Result<(), &'static str> {
-        let sid_len = u32::try_from(sid.len()).map_err(|_| "session_id")?;
-        let lic_len = u32::try_from(license.len()).map_err(|_| "license")?;
-        let sid_ptr = if sid.is_empty() {
-            std::ptr::null()
-        } else {
-            sid.as_ptr().cast::<c_char>()
-        };
-        let lic_ptr = if license.is_empty() {
-            std::ptr::null()
-        } else {
-            license.as_ptr()
-        };
+    pub fn update_session(&self, promise_id: u32, sid: &[u8], license: &[u8]) -> Result<()> {
+        let sid_len = len_u32(sid.len(), "session_id")?;
+        let lic_len = len_u32(license.len(), "license")?;
+        let sid_ptr = slice_ptr_or_null(sid).cast::<c_char>();
+        let lic_ptr = slice_ptr_or_null(license);
         unsafe {
             (self.vtable().update_session)(
                 self.raw, promise_id, sid_ptr, sid_len, lic_ptr, lic_len,
@@ -393,13 +375,9 @@ impl CdmInstance {
         Ok(())
     }
 
-    pub fn close_session(&self, promise_id: u32, sid: &[u8]) -> Result<(), &'static str> {
-        let sid_len = u32::try_from(sid.len()).map_err(|_| "session_id")?;
-        let sid_ptr = if sid.is_empty() {
-            std::ptr::null()
-        } else {
-            sid.as_ptr().cast::<c_char>()
-        };
+    pub fn close_session(&self, promise_id: u32, sid: &[u8]) -> Result<()> {
+        let sid_len = len_u32(sid.len(), "session_id")?;
+        let sid_ptr = slice_ptr_or_null(sid).cast::<c_char>();
         unsafe { (self.vtable().close_session)(self.raw, promise_id, sid_ptr, sid_len) };
         Ok(())
     }

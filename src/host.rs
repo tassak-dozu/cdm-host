@@ -1,7 +1,7 @@
 //! Pure-Rust implementation of `cdm::Buffer`, `cdm::DecryptedBlock`, and
 //! `cdm::Host_{10,11,12}`, plus promise tracking and deadline-ordered timer heap.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::{c_char, c_void};
@@ -37,12 +37,14 @@ static BUFFER_VTABLE: BufferVtable = BufferVtable {
 };
 
 impl RustBuffer {
-    fn try_new(mut data: Vec<u8>, capacity: usize) -> Option<Box<Self>> {
+    fn try_new(mut data: Vec<u8>, capacity: usize) -> std::result::Result<Box<Self>, Vec<u8>> {
         if data.len() < capacity {
-            data.try_reserve_exact(capacity - data.len()).ok()?;
+            if data.try_reserve(capacity - data.len()).is_err() {
+                return Err(data);
+            }
             data.resize(capacity, 0);
         }
-        Some(Box::new(Self {
+        Ok(Box::new(Self {
             vtable: &BUFFER_VTABLE,
             data,
             size: 0,
@@ -130,7 +132,10 @@ impl Drop for RustDecryptedBlock {
 
 unsafe extern "C" fn block_set_decrypted_buffer(this: *mut c_void, buffer: *mut c_void) {
     let this = &mut *this.cast::<RustDecryptedBlock>();
-    this.buffer = buffer;
+    if this.buffer != buffer {
+        drop(this.take_buffer());
+        this.buffer = buffer;
+    }
 }
 
 unsafe extern "C" fn block_decrypted_buffer(this: *mut c_void) -> *mut c_void {
@@ -284,8 +289,8 @@ impl HostState {
 
 #[repr(C)]
 pub struct HostObject {
-    vtable: *const c_void,
-    pub abi_version: i32,
+    vtable: Cell<*const c_void>,
+    pub abi_version: Cell<i32>,
     pub state: RefCell<HostState>,
 }
 
@@ -336,15 +341,15 @@ fn vtable_for_abi(abi_version: i32) -> *const c_void {
 impl HostObject {
     pub fn new(abi_version: i32) -> Box<Self> {
         Box::new(Self {
-            vtable: vtable_for_abi(abi_version),
-            abi_version,
+            vtable: Cell::new(vtable_for_abi(abi_version)),
+            abi_version: Cell::new(abi_version),
             state: RefCell::new(HostState::default()),
         })
     }
 
-    pub fn set_abi_version(&mut self, abi_version: i32) {
-        self.abi_version = abi_version;
-        self.vtable = vtable_for_abi(abi_version);
+    pub fn set_abi_version(&self, abi_version: i32) {
+        self.abi_version.set(abi_version);
+        self.vtable.set(vtable_for_abi(abi_version));
     }
 }
 
@@ -381,9 +386,15 @@ unsafe extern "C" fn host_allocate(this: *mut c_void, capacity: u32) -> *mut c_v
     } else {
         host.state.borrow_mut().spare_buf.take().unwrap_or_default()
     };
+    let had_recycled = cap != 0 && recycled.capacity() > 0;
     match RustBuffer::try_new(recycled, cap) {
-        Some(buf) => Box::into_raw(buf).cast::<c_void>(),
-        None => std::ptr::null_mut(),
+        Ok(buf) => Box::into_raw(buf).cast::<c_void>(),
+        Err(unused) => {
+            if had_recycled {
+                host.state.borrow_mut().spare_buf = Some(unused);
+            }
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -578,62 +589,5 @@ unsafe extern "C" fn host_request_storage_id(_this: *mut c_void, _version: u32) 
 unsafe extern "C" fn host_report_metrics(_this: *mut c_void, _metric_name: u32, _value: u64) {}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn push_timer_never_fires_overflowing_delay_immediately() {
-        let mut state = HostState::default();
-        let before = Instant::now();
-        state.push_timer(i64::MAX, std::ptr::null_mut());
-        assert!(state.pop_due_timer(before).is_none());
-        if let Some(deadline) = state.next_timer_deadline() {
-            assert!(deadline > before);
-        }
-    }
-
-    #[test]
-    fn keys_change_handles_null_pointer_with_large_count() {
-        let host = HostObject::new(12);
-        let sid = b"s1";
-        unsafe {
-            host_on_session_keys_change(
-                (&*host as *const HostObject).cast_mut().cast(),
-                sid.as_ptr().cast(),
-                sid.len() as u32,
-                false,
-                std::ptr::null(),
-                u32::MAX,
-            );
-        }
-        let st = host.state.borrow();
-        let sess = st.sessions.get(sid.as_slice()).unwrap();
-        assert!(sess.keys.is_empty());
-        assert!(!sess.has_usable_key);
-    }
-
-    #[test]
-    fn late_expiration_and_closed_do_not_create_ghost_sessions() {
-        let host = HostObject::new(12);
-        let sid = b"gone";
-        let ptr = (&*host as *const HostObject).cast_mut().cast();
-        unsafe {
-            host_on_expiration_change(ptr, sid.as_ptr().cast(), sid.len() as u32, 1_900_000_000.0);
-            host_on_session_closed(ptr, sid.as_ptr().cast(), sid.len() as u32);
-        }
-        assert!(host.state.borrow().sessions.is_empty());
-    }
-
-    #[test]
-    fn decrypted_block_drop_reclaims_attached_buffer() {
-        let buf = RustBuffer::try_new(Vec::new(), 32).unwrap();
-        let mut blk = RustDecryptedBlock::new();
-        unsafe {
-            block_set_decrypted_buffer(
-                (&mut blk as *mut RustDecryptedBlock).cast(),
-                Box::into_raw(buf).cast(),
-            );
-        }
-        drop(blk);
-    }
-}
+#[path = "host_tests.rs"]
+mod tests;

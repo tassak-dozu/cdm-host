@@ -46,6 +46,8 @@ const GMP_PLATFORM: Option<&str> = None;
 const MAX_CRX_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper bound on extracted `manifest.json` size inside a `.crx3` (1 MiB).
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+/// Upper bound on extracted CDM signature file size (1 MiB).
+const MAX_SIG_BYTES: u64 = 1024 * 1024;
 /// Upper bound on extracted CDM shared library size (64 MiB).
 const MAX_LIB_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -96,9 +98,21 @@ pub(super) fn download_into(dir: &Path, target: &Path) -> Result<()> {
         .map_err(|e| Error::io(format!("create staging dir {}", staging_dir.display()), e))?;
 
     let staged_file = staging_dir.join(SO_NAME);
+    let sig_name = format!("{SO_NAME}.sig");
+    let staged_sig = staging_dir.join(&sig_name);
+    let target_sig = dir.join(&sig_name);
     let res = (|| {
-        extract_cdm_from_zip(zip_bytes, platform_dir, SO_NAME, &staged_file)?;
+        let has_sig =
+            extract_cdm_from_zip(zip_bytes, platform_dir, SO_NAME, &staged_file, &staged_sig)?;
         set_executable(&staged_file)?;
+        if has_sig {
+            std::fs::rename(&staged_sig, &target_sig).map_err(|e| {
+                Error::io(
+                    format!("move staged CDM signature into {}", target_sig.display()),
+                    e,
+                )
+            })?;
+        }
         std::fs::rename(&staged_file, target)
             .map_err(|e| Error::io(format!("move staged CDM into {}", target.display()), e))
     })();
@@ -120,13 +134,18 @@ fn sanitize_version(version: &str) -> String {
 
 fn build_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
+        .https_only(true)
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
 }
 
 fn ensure_https(url: &str, context: &str) -> Result<()> {
-    if url.starts_with("https://") {
+    if url
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         Ok(())
     } else {
         Err(Error::Package(format!(
@@ -142,15 +161,15 @@ fn fetch_text(agent: &ureq::Agent, url: &str, context: &'static str) -> Result<S
         source: e.into(),
     })?;
     ensure_https(resp.get_url(), context)?;
-    let mut body = String::new();
+    let mut raw = Vec::new();
     resp.into_reader()
         .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_string(&mut body)
+        .read_to_end(&mut raw)
         .map_err(|e| Error::io(context, e))?;
-    if body.len() as u64 > MAX_MANIFEST_BYTES {
+    if raw.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(Error::Package("GMP manifest exceeded size limit".into()));
     }
-    Ok(body)
+    String::from_utf8(raw).map_err(|e| Error::Package(format!("GMP manifest is not UTF-8: {e}")))
 }
 
 fn fetch_bounded(
@@ -195,28 +214,20 @@ fn read_attr(e: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
 }
 
 struct RawArtifact {
+    label: &'static str,
     url: Option<String>,
+    hash_function: Option<String>,
     sha512_hex: Option<String>,
-    size: Option<u64>,
+    size_raw: Option<String>,
 }
 
-fn read_integrity_attrs(e: &BytesStart<'_>, label: &str) -> Result<RawArtifact> {
-    if let Some(hf) = read_attr(e, "hashFunction")? {
-        if !hf.eq_ignore_ascii_case("sha512") {
-            return Err(Error::Package(format!("unsupported hashFunction: {hf}")));
-        }
-    }
-    let size = match read_attr(e, "size")? {
-        Some(sz) => Some(
-            sz.parse::<u64>()
-                .map_err(|_| Error::Package(format!("invalid {label} size")))?,
-        ),
-        None => None,
-    };
+fn read_integrity_attrs(e: &BytesStart<'_>, label: &'static str) -> Result<RawArtifact> {
     Ok(RawArtifact {
+        label,
         url: read_attr(e, "URL")?,
+        hash_function: read_attr(e, "hashFunction")?,
         sha512_hex: read_attr(e, "hashValue")?,
-        size,
+        size_raw: read_attr(e, "size")?,
     })
 }
 
@@ -227,6 +238,7 @@ fn parse_gmp_manifest(xml: &str) -> Result<GmpAddon> {
     let mut found_widevine = false;
     let mut version: Option<String> = None;
     let mut artifact: Option<RawArtifact> = None;
+    let mut saw_complete_patch = false;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -249,9 +261,13 @@ fn parse_gmp_manifest(xml: &str) -> Result<GmpAddon> {
                         }
                     }
                     "patch" if in_widevine => {
-                        let is_complete = read_attr(&e, "type")?.as_deref() == Some("complete");
-                        if is_complete || artifact.is_none() {
+                        let is_complete = read_attr(&e, "type")?
+                            .is_some_and(|t| t.eq_ignore_ascii_case("complete"));
+                        if is_complete || (!saw_complete_patch && artifact.is_none()) {
                             artifact = Some(read_integrity_attrs(&e, "patch")?);
+                            if is_complete {
+                                saw_complete_patch = true;
+                            }
                         }
                     }
                     _ => {}
@@ -267,6 +283,11 @@ fn parse_gmp_manifest(xml: &str) -> Result<GmpAddon> {
 
     let artifact =
         artifact.ok_or_else(|| Error::Package("no gmp-widevinecdm URL in GMP XML".into()))?;
+    if let Some(hf) = artifact.hash_function {
+        if !hf.eq_ignore_ascii_case("sha512") {
+            return Err(Error::Package(format!("unsupported hashFunction: {hf}")));
+        }
+    }
     let url = artifact
         .url
         .ok_or_else(|| Error::Package("no gmp-widevinecdm URL in GMP XML".into()))?;
@@ -280,8 +301,10 @@ fn parse_gmp_manifest(xml: &str) -> Result<GmpAddon> {
         ));
     }
     let size = artifact
-        .size
-        .ok_or_else(|| Error::Package("no package size in GMP XML".into()))?;
+        .size_raw
+        .ok_or_else(|| Error::Package("no package size in GMP XML".into()))?
+        .parse::<u64>()
+        .map_err(|_| Error::Package(format!("invalid {} size", artifact.label)))?;
     if size == 0 || size > MAX_CRX_BYTES {
         return Err(Error::Package(format!(
             "unexpected GMP package size {size}"
@@ -345,7 +368,13 @@ fn strip_crx3_header(crx: &[u8]) -> Result<&[u8]> {
 }
 
 fn is_safe_zip_path(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('/') || name.starts_with('\\') {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.contains(&0)
+        || bytes[0] == b'/'
+        || bytes[0] == b'\\'
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
         return false;
     }
     let normalized = name.replace('\\', "/");
@@ -377,21 +406,52 @@ fn select_sub_package_path(manifest_json: &str, platform_dir: &str) -> Option<St
     None
 }
 
+fn extract_zip_file_bounded(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    index: usize,
+    dest: &Path,
+    max_bytes: u64,
+    label: &'static str,
+) -> Result<()> {
+    let entry = archive
+        .by_index(index)
+        .map_err(|e| Error::Package(format!("open {label} zip entry: {e}")))?;
+    let mut out = std::fs::File::create(dest)
+        .map_err(|e| Error::io(format!("create {}", dest.display()), e))?;
+    let written = std::io::copy(&mut entry.take(max_bytes + 1), &mut out)
+        .map_err(|e| Error::io(format!("extract {label}"), e))?;
+    if written > max_bytes {
+        return Err(Error::Package(format!(
+            "extracted {label} exceeded maximum size"
+        )));
+    }
+    Ok(())
+}
+
 fn extract_cdm_from_zip(
     zip_bytes: &[u8],
     platform_dir: &str,
     so_name: &str,
     dest_file: &Path,
-) -> Result<()> {
+    dest_sig: &Path,
+) -> Result<bool> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
         .map_err(|e| Error::Package(format!("open CRX3 zip payload: {e}")))?;
 
     let mut manifest_text = String::new();
     if let Ok(manifest_file) = archive.by_name("manifest.json") {
+        let mut raw = Vec::new();
         manifest_file
-            .take(MAX_MANIFEST_BYTES)
-            .read_to_string(&mut manifest_text)
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut raw)
             .map_err(|e| Error::io("read manifest.json", e))?;
+        if raw.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(Error::Package(
+                "CRX3 manifest.json exceeded size limit".into(),
+            ));
+        }
+        manifest_text = String::from_utf8(raw)
+            .map_err(|e| Error::Package(format!("CRX3 manifest.json is not UTF-8: {e}")))?;
     }
 
     let preferred_dir = select_sub_package_path(&manifest_text, platform_dir)
@@ -400,7 +460,10 @@ fn extract_cdm_from_zip(
         .filter(|s| !s.is_empty());
 
     let fallback_suffix = format!("_platform_specific/{platform_dir}/{so_name}");
-    let mut chosen_index: Option<usize> = None;
+    let fallback_suffix_slash = format!("/{fallback_suffix}");
+    let so_suffix_slash = format!("/{so_name}");
+    let mut chosen: Option<(u8, usize, String)> = None;
+    let mut file_indices: Vec<(String, usize)> = Vec::new();
 
     for i in 0..archive.len() {
         let entry = archive
@@ -417,130 +480,43 @@ fn extract_cdm_from_zip(
             continue;
         }
         let norm = name.replace('\\', "/");
-        if let Some(pref) = &preferred_dir {
-            if norm == format!("{pref}/{so_name}") || norm == *pref {
-                chosen_index = Some(i);
-                break;
-            }
-        }
-        if norm.ends_with(&fallback_suffix)
-            || (chosen_index.is_none()
-                && (norm == so_name || norm.ends_with(&format!("/{so_name}"))))
+        let rank = if preferred_dir
+            .as_deref()
+            .is_some_and(|pref| norm == format!("{pref}/{so_name}") || norm == pref)
         {
-            chosen_index = Some(i);
+            3
+        } else if norm == fallback_suffix || norm.ends_with(&fallback_suffix_slash) {
+            2
+        } else if norm == so_name || norm.ends_with(&so_suffix_slash) {
+            1
+        } else {
+            0
+        };
+        if rank > 0 && chosen.as_ref().is_none_or(|(best, _, _)| rank > *best) {
+            chosen = Some((rank, i, norm.clone()));
         }
+        file_indices.push((norm, i));
     }
 
-    let idx = chosen_index
+    let (_, idx, chosen_norm) = chosen
         .ok_or_else(|| Error::Package(format!("no {so_name} found inside the CRX3 zip payload")))?;
-    let entry = archive
-        .by_index(idx)
-        .map_err(|e| Error::Package(format!("open CDM zip entry: {e}")))?;
-    let mut out = std::fs::File::create(dest_file)
-        .map_err(|e| Error::io(format!("create {}", dest_file.display()), e))?;
-    let written = std::io::copy(&mut entry.take(MAX_LIB_BYTES + 1), &mut out)
-        .map_err(|e| Error::io("extract CDM binary", e))?;
-    if written > MAX_LIB_BYTES {
-        return Err(Error::Package(
-            "extracted CDM binary exceeded maximum size".into(),
-        ));
+    extract_zip_file_bounded(&mut archive, idx, dest_file, MAX_LIB_BYTES, "CDM binary")?;
+
+    let sig_norm = format!("{chosen_norm}.sig");
+    if let Some((_, sig_idx)) = file_indices.iter().find(|(n, _)| *n == sig_norm) {
+        extract_zip_file_bounded(
+            &mut archive,
+            *sig_idx,
+            dest_sig,
+            MAX_SIG_BYTES,
+            "CDM signature",
+        )?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
-    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_gmp_manifest_extracts_widevine_fields() {
-        let digest = "ab".repeat(64);
-        let xml = format!(
-            r#"<?xml version="1.0"?>
-<updates>
-  <addons>
-    <addon id="gmp-gmpopenh264" version="2.3.2" URL="https://example.com/h264.zip" hashFunction="sha512" hashValue="{digest}" size="100"/>
-    <addon id="gmp-widevinecdm" version="4.10.3112.0" URL="https://edgedl.me.gvt1.com/cdm.crx3" hashFunction="sha512" hashValue="{digest}" size="2048"/>
-  </addons>
-</updates>"#
-        );
-        let addon = parse_gmp_manifest(&xml).unwrap();
-        assert_eq!(addon.version, "4.10.3112.0");
-        assert_eq!(addon.url, "https://edgedl.me.gvt1.com/cdm.crx3");
-        assert_eq!(addon.size, 2048);
-        assert_eq!(addon.sha512_hex, digest);
-    }
-
-    #[test]
-    fn parse_gmp_manifest_does_not_mix_partial_and_complete_patch_attrs() {
-        let digest = "ab".repeat(64);
-        let xml = format!(
-            r#"<?xml version="1.0"?>
-<updates>
-  <addons>
-    <addon id="gmp-widevinecdm" version="4.10.3112.0">
-      <patch type="partial" URL="https://example.com/partial.mar" hashFunction="sha512" hashValue="{digest}" size="99"/>
-      <patch type="complete" URL="https://edgedl.me.gvt1.com/full.crx3" hashFunction="sha512" hashValue="{digest}"/>
-    </addon>
-  </addons>
-</updates>"#
-        );
-        // Complete patch lacks `size`: must fail instead of inheriting `99` from partial.
-        assert!(parse_gmp_manifest(&xml).is_err());
-    }
-
-    #[test]
-    fn verify_crx_digest_accepts_match_and_rejects_mismatch() {
-        let payload = b"widevine-crx-bytes";
-        let expected = bytes_to_hex_lower(&Sha512::digest(payload));
-        assert!(verify_crx_digest(payload, payload.len() as u64, &expected).is_ok());
-        assert!(verify_crx_digest(payload, payload.len() as u64 + 1, &expected).is_err());
-        let bad = "00".repeat(64);
-        assert!(verify_crx_digest(payload, payload.len() as u64, &bad).is_err());
-    }
-
-    #[test]
-    fn strip_crx3_header_validates_magic_version_and_bounds() {
-        let mut crx = Vec::new();
-        crx.extend_from_slice(b"Cr24");
-        crx.extend_from_slice(&3u32.to_le_bytes());
-        crx.extend_from_slice(&4u32.to_le_bytes());
-        crx.extend_from_slice(&[1, 2, 3, 4]);
-        crx.extend_from_slice(b"PK\x03\x04zip");
-        assert_eq!(strip_crx3_header(&crx).unwrap(), b"PK\x03\x04zip");
-
-        assert!(strip_crx3_header(b"Cr24").is_err());
-        assert!(strip_crx3_header(b"NOPE\x03\x00\x00\x00\x00\x00\x00\x00data").is_err());
-        assert!(strip_crx3_header(b"Cr24\x02\x00\x00\x00\x00\x00\x00\x00data").is_err());
-        assert!(strip_crx3_header(b"Cr24\x03\x00\x00\x00\x99\x00\x00\x00data").is_err());
-    }
-
-    #[test]
-    fn select_sub_package_path_matches_target_platform() {
-        let manifest = r#"{
-            "platforms": [
-                {"os": "mac", "arch": "arm64", "sub_package_path": "_platform_specific/mac_arm64/"},
-                {"os": "linux", "arch": "x64", "sub_package_path": "_platform_specific/linux_x64/"}
-            ]
-        }"#;
-        assert_eq!(
-            select_sub_package_path(manifest, "linux_x64").as_deref(),
-            Some("_platform_specific/linux_x64/")
-        );
-        assert_eq!(
-            select_sub_package_path(manifest, "mac_arm64").as_deref(),
-            Some("_platform_specific/mac_arm64/")
-        );
-        assert_eq!(select_sub_package_path(manifest, "win_x64"), None);
-    }
-
-    #[test]
-    fn is_safe_zip_path_rejects_traversal() {
-        assert!(is_safe_zip_path(
-            "_platform_specific/linux_x64/libwidevinecdm.so"
-        ));
-        assert!(!is_safe_zip_path("../evil.so"));
-        assert!(!is_safe_zip_path("/etc/passwd"));
-        assert!(!is_safe_zip_path("_platform_specific/../../evil.so"));
-    }
-}
+#[path = "download_tests.rs"]
+mod tests;

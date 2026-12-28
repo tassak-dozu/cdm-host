@@ -2,7 +2,7 @@
 name = "cdm-host"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.89"
 description = "Pure-Rust cross-platform native host for the system Widevine CDM via its official cdm::ContentDecryptionModule interface — no C++ compiler required."
 license = "MIT"
 repository = "https://github.com/tassak-dozu/cdm-host"

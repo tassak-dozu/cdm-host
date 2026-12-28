@@ -106,7 +106,7 @@ impl CdmSession {
             return Err(Error::SessionClosed);
         }
 
-        {
+        let had_usable_key = {
             let mut st = self.inner.host.state.borrow_mut();
             let Some(sess) = st.sessions.get_mut(&self.id_bytes) else {
                 self.closed = true;
@@ -117,20 +117,37 @@ impl CdmSession {
                 return Err(Error::SessionClosed);
             }
             sess.keys_changed = false;
-            sess.has_usable_key = false;
-        }
+            sess.has_usable_key
+        };
 
         let pid = self.inner.alloc_promise();
         self.inner
             .cdm
-            .update_session(pid, &self.id_bytes, license)
-            .map_err(Error::InvalidInput)?;
+            .update_session(pid, &self.id_bytes, license)?;
 
-        let outcome = self.inner.await_promise(pid, |st, _| {
-            st.sessions
-                .get(&self.id_bytes)
-                .is_some_and(|s| s.has_usable_key)
+        let outcome = self.inner.await_promise(pid, |st, out| {
+            let Some(sess) = st.sessions.get(&self.id_bytes) else {
+                return true;
+            };
+            if sess.closed || (sess.keys_changed && sess.has_usable_key) {
+                return true;
+            }
+            // For renewals on an already-usable session, stop once the promise
+            // resolves rather than waiting for a redundant key-change callback.
+            had_usable_key && matches!(out, Some(PromiseOutcome::Resolved))
         });
+        let session_closed = self
+            .inner
+            .host
+            .state
+            .borrow()
+            .sessions
+            .get(&self.id_bytes)
+            .is_none_or(|s| s.closed);
+        if session_closed {
+            self.closed = true;
+        }
+        let is_resolved = matches!(outcome, Some(PromiseOutcome::Resolved));
         if let Some(err) = outcome.and_then(PromiseOutcome::into_rejection_error) {
             return Err(err);
         }
@@ -139,15 +156,24 @@ impl CdmSession {
         let Some(sess) = st.sessions.get(&self.id_bytes) else {
             return Err(Error::SessionClosed);
         };
-        if sess.has_usable_key {
-            return Ok(());
+        if sess.closed {
+            return Err(Error::SessionClosed);
         }
-        if let Some(first_bad) = sess.keys.iter().find(|k| k.status != KeyStatus::Usable) {
-            return Err(Error::KeyNotUsable {
-                status: first_bad.status,
-                system_code: first_bad.system_code,
-                keys: sess.keys.clone(),
-            });
+        if sess.keys_changed {
+            if sess.has_usable_key {
+                return Ok(());
+            }
+            if let Some(first_bad) = sess.keys.iter().find(|k| k.status != KeyStatus::Usable) {
+                return Err(Error::KeyNotUsable {
+                    status: first_bad.status,
+                    system_code: first_bad.system_code,
+                    keys: sess.keys.clone(),
+                });
+            }
+            return Err(Error::NoKeyChange);
+        }
+        if had_usable_key && is_resolved {
+            return Ok(());
         }
         Err(Error::NoKeyChange)
     }
