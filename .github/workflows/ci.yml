@@ -35,5 +35,24 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo build --locked --all-features
-      # No CDM on the runners: the tests cover only CDM-free paths.
+      # Runs CDM-free unit tests and the mock CDM cdylib integration tests.
       - run: cargo test --locked --all-features
+
+      # CI-only ABI layout & vtable slot verification against vendor/content_decryption_module.h.
+      # Crate consumers never need a C/C++ compiler.
+      - name: Verify C++ ABI layout (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          c++ -std=c++14 -Wall -Wextra -Werror -Ivendor tests/abi/check_abi.cc -o "${RUNNER_TEMP}/check_abi"
+          "${RUNNER_TEMP}/check_abi"
+
+      - name: Set up MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Verify C++ ABI layout (MSVC)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          cl /nologo /std:c++14 /EHsc /W4 /WX /Ivendor tests\abi\check_abi.cc /Fe:"%RUNNER_TEMP%\check_abi.exe"
+          "%RUNNER_TEMP%\check_abi.exe"
